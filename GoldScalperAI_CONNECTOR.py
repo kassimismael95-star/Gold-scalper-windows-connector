@@ -461,6 +461,37 @@ _missing_engine_api = [name for name in _required_engine_api if not hasattr(_bot
 if _missing_engine_api:
     raise RuntimeError("Loaded BOT engine is incompatible; missing required API: %s" % ", ".join(_missing_engine_api))
 _bot_engine.log = log
+
+# The connector is the final execution boundary for live-account supervision.
+# Older BOT engine revisions may not yet contain the live-validation guard, so
+# enforce the policy here as well. Until the server explicitly sends the JSON
+# boolean true for thresholds_validated, live positions are observation-only:
+# preserve the broker-attached SL/TP and do not close, partially close, trail,
+# or extend targets. This guard affects post-entry management only; it never
+# changes the original entry strategy or entry eligibility.
+_BOT_SUPERVISOR_BASE = _bot_engine.Supervisor
+class _ConnectorSafetySupervisor(_BOT_SUPERVISOR_BASE):
+    @staticmethod
+    def _live_supervisor_validated(engine):
+        return engine.mode != "live" or engine.sup.get("thresholds_validated") is True
+
+    def manage(self, st, pos, tick):
+        if not self._live_supervisor_validated(self.e):
+            st["last_management_reason"] = "LIVE_SUPERVISOR_ADVISORY_UNVALIDATED"
+            self.e._persist_position(st)
+            return
+        return super().manage(st, pos, tick)
+
+    def manage_basket(self, tick):
+        if not self._live_supervisor_validated(self.e):
+            return
+        return super().manage_basket(tick)
+
+# AccountEngine.step() resolves Supervisor from the BOT module's globals.
+# Replacing that class here makes the safety boundary effective for every
+# account worker, including when an older compatible BOT file is bundled.
+_bot_engine.Supervisor = _ConnectorSafetySupervisor
+
 AccountEngine = _bot_engine.AccountEngine
 Supervisor = _bot_engine.Supervisor
 original_equity_tier = _bot_engine.original_equity_tier
