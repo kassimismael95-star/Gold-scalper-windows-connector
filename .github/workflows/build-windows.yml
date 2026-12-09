@@ -13,7 +13,7 @@ jobs:
   build-windows:
     name: Build Windows 64-bit Installer
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout connector repository
@@ -29,12 +29,31 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $connector = @('GoldScalperAI_CONNECTOR.py', 'connector.py') | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $connector) { throw 'Missing GoldScalperAI_CONNECTOR.py or connector.py.' }
-          foreach ($file in @('GoldScalperAI.ico', 'GoldScalperAI_Installer.iss', 'requirements.txt')) {
-            if (-not (Test-Path $file -PathType Leaf)) { throw "Required build file is missing: $file" }
+
+          $connector = @(
+            'GoldScalperAI_CONNECTOR.py',
+            'connector.py'
+          ) | Where-Object {
+            Test-Path $_ -PathType Leaf
+          } | Select-Object -First 1
+
+          if (-not $connector) {
+            throw 'Missing GoldScalperAI_CONNECTOR.py or connector.py.'
           }
-          "CONNECTOR_SOURCE=$connector" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          foreach ($file in @(
+            'GoldScalperAI.ico',
+            'GoldScalperAI_Installer.iss',
+            'requirements.txt'
+          )) {
+            if (-not (Test-Path $file -PathType Leaf)) {
+              throw "Required build file is missing: $file"
+            }
+          }
+
+          "CONNECTOR_SOURCE=$connector" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
           Write-Host "Connector source: $connector"
 
       - name: Download compatible BOT engine
@@ -43,109 +62,269 @@ jobs:
           ENGINE_URL: ${{ vars.BOT_ENGINE_RAW_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ([string]::IsNullOrWhiteSpace($env:ENGINE_URL)) { throw 'Missing repository variable BOT_ENGINE_RAW_URL.' }
-          if ($env:ENGINE_URL -notmatch '^https://raw\.githubusercontent\.com/') { throw 'BOT_ENGINE_RAW_URL must be a raw.githubusercontent.com URL.' }
-          Invoke-WebRequest -Uri $env:ENGINE_URL -OutFile 'GoldScalperAI_BOT.py'
-          if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) { throw 'BOT engine download failed.' }
-          if ((Get-Item 'GoldScalperAI_BOT.py').Length -lt 10000) { throw 'Downloaded BOT engine is unexpectedly small.' }
-          Write-Host "BOT engine downloaded: $((Get-Item 'GoldScalperAI_BOT.py').Length) bytes"
+
+          if ([string]::IsNullOrWhiteSpace($env:ENGINE_URL)) {
+            throw 'Missing repository variable BOT_ENGINE_RAW_URL.'
+          }
+
+          if ($env:ENGINE_URL -notmatch '^https://raw\.githubusercontent\.com/') {
+            throw 'BOT_ENGINE_RAW_URL must be a raw.githubusercontent.com URL.'
+          }
+
+          Invoke-WebRequest `
+            -Uri $env:ENGINE_URL `
+            -OutFile 'GoldScalperAI_BOT.py'
+
+          if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) {
+            throw 'BOT engine download failed.'
+          }
+
+          $size = (Get-Item 'GoldScalperAI_BOT.py').Length
+
+          if ($size -lt 10000) {
+            throw 'Downloaded BOT engine is unexpectedly small.'
+          }
+
+          Write-Host "BOT engine downloaded: $size bytes"
 
       - name: Check required BOT engine functions
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          @'
+
+          $script = @'
           import ast
           from pathlib import Path
-          source = Path('GoldScalperAI_BOT.py').read_text(encoding='utf-8-sig')
+
+          source = Path("GoldScalperAI_BOT.py").read_text(
+              encoding="utf-8-sig"
+          )
+
           tree = ast.parse(source)
-          names = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
-          required = {
-              'AccountEngine', 'Supervisor', 'original_equity_tier',
-              'original_raw_score', 'original_confidence', 'original_dynamic_sl_tp',
-              'original_lot_for_entry', 'original_add_position_ok', 'momentum_signal',
-              'strategy_gaps', 'floor_step', 'round_tick', 'NeedsOriginalSource',
-              'UnknownOutcome'
+
+          names = {
+              node.name
+              for node in tree.body
+              if isinstance(
+                  node,
+                  (
+                      ast.FunctionDef,
+                      ast.AsyncFunctionDef,
+                      ast.ClassDef
+                  )
+              )
           }
+
+          required = {
+              "AccountEngine",
+              "Supervisor",
+              "original_equity_tier",
+              "original_raw_score",
+              "original_confidence",
+              "original_dynamic_sl_tp",
+              "original_lot_for_entry",
+              "original_add_position_ok",
+              "momentum_signal",
+              "strategy_gaps",
+              "floor_step",
+              "round_tick",
+              "NeedsOriginalSource",
+              "UnknownOutcome"
+          }
+
           missing = sorted(required - names)
+
           if missing:
-              raise SystemExit('BOT engine is incompatible. Missing: ' + ', '.join(missing))
-          print('PASS: BOT engine compatibility verified.')
-          '@ | Set-Content -Encoding UTF8 check_engine.py
+              raise SystemExit(
+                  "BOT engine is incompatible. Missing: "
+                  + ", ".join(missing)
+              )
+
+          print("PASS: BOT engine required names verified.")
+          '@
+
+          $script | Set-Content -Encoding UTF8 check_engine.py
+
           python check_engine.py
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'BOT engine compatibility check failed.'
+          }
 
       - name: Install Python dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
           python -m pip install --upgrade pip
+
           python -m pip install -r requirements.txt
+
           python -m pip install 'pyinstaller>=6.10,<7'
+
           python -m pip check
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Python dependency installation or validation failed.'
+          }
 
       - name: Check Python syntax
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
           python -m py_compile "$env:CONNECTOR_SOURCE"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Connector Python syntax check failed.'
+          }
+
           python -m py_compile GoldScalperAI_BOT.py
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'BOT engine Python syntax check failed.'
+          }
+
           Write-Host 'PASS: Python syntax checks.'
 
       - name: Run connector self-tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
           python "$env:CONNECTOR_SOURCE" selftest
-          if ($LASTEXITCODE -ne 0) { throw 'Connector source self-tests failed.' }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Connector source self-tests failed.'
+          }
+
           Write-Host 'PASS: Connector source self-tests.'
 
       - name: Build standalone Windows application
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
-          python -m PyInstaller --noconfirm --clean --onedir --windowed `
+
+          Remove-Item -Recurse -Force build, dist `
+            -ErrorAction SilentlyContinue
+
+          python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --onedir `
+            --windowed `
             --name GoldScalperAI_Connector `
             --icon GoldScalperAI.ico `
             --add-data 'GoldScalperAI_BOT.py;.' `
             --add-data 'GoldScalperAI.ico;.' `
             --collect-all MetaTrader5 `
+            --collect-all requests `
+            --collect-all urllib3 `
+            --collect-all certifi `
+            --collect-all charset_normalizer `
+            --collect-all idna `
+            --collect-all cryptography `
+            --collect-all pystray `
+            --collect-all psutil `
+            --collect-all PIL `
+            --hidden-import requests `
+            --hidden-import urllib3 `
+            --hidden-import certifi `
+            --hidden-import charset_normalizer `
+            --hidden-import idna `
+            --hidden-import cryptography.fernet `
+            --hidden-import MetaTrader5 `
             --hidden-import pystray `
             --hidden-import PIL `
             --hidden-import PIL.Image `
             --hidden-import PIL.ImageDraw `
             --hidden-import psutil `
-            --hidden-import cryptography.fernet `
             "$env:CONNECTOR_SOURCE"
-          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'PyInstaller build failed.'
+          }
+
           $app = 'dist\GoldScalperAI_Connector\GoldScalperAI_Connector.exe'
-          if (!(Test-Path $app -PathType Leaf)) { throw 'Standalone Windows application EXE was not created.' }
+
+          if (!(Test-Path $app -PathType Leaf)) {
+            throw 'Standalone Windows application EXE was not created.'
+          }
+
           Write-Host "Standalone application created: $app"
+
+      - name: Verify bundled BOT engine and runtime files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $folder = 'dist\GoldScalperAI_Connector'
+
+          foreach ($file in @(
+            'GoldScalperAI_Connector.exe',
+            'GoldScalperAI_BOT.py',
+            'GoldScalperAI.ico'
+          )) {
+            $path = Join-Path $folder $file
+
+            if (!(Test-Path $path -PathType Leaf)) {
+              throw "Required packaged file is missing: $path"
+            }
+          }
+
+          Write-Host 'PASS: Required application files are packaged.'
 
       - name: Install Inno Setup 6
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
           choco install innosetup --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup installation failed.'
+          }
 
       - name: Build one-click Windows installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $iscc) { throw 'Inno Setup compiler ISCC.exe was not found.' }
-          & $iscc /Qp 'GoldScalperAI_Installer.iss'
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
-          $installer = Get-ChildItem 'installer-output' -Filter '*.exe' -File | Select-Object -First 1
-          if (-not $installer) { throw 'Installer EXE was not produced in installer-output.' }
-          if ($installer.Length -lt 1000000) { throw 'Installer EXE is unexpectedly small.' }
-          Write-Host "Installer ready: $($installer.FullName) ($($installer.Length) bytes)"
+          ) | Where-Object {
+            Test-Path $_ -PathType Leaf
+          } | Select-Object -First 1
 
-      - name: Publish direct EXE download on GitHub Releases
+          if (-not $iscc) {
+            throw 'Inno Setup compiler ISCC.exe was not found.'
+          }
+
+          & $iscc /Qp 'GoldScalperAI_Installer.iss'
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup compilation failed.'
+          }
+
+          $installer = Get-ChildItem `
+            'installer-output' `
+            -Filter 'GoldScalperAI_Connector_Setup_*.exe' `
+            -File |
+            Select-Object -First 1
+
+          if (-not $installer) {
+            throw 'Expected installer EXE was not produced.'
+          }
+
+          if ($installer.Length -lt 1000000) {
+            throw 'Installer EXE is unexpectedly small.'
+          }
+
+          Write-Host "Installer ready: $($installer.FullName)"
+          Write-Host "Installer size: $($installer.Length) bytes"
+
+      - name: Publish installer on GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: windows-build-${{ github.run_number }}-${{ github.run_attempt }}
@@ -154,5 +333,5 @@ jobs:
           draft: false
           prerelease: true
           make_latest: false
-          files: installer-output/*.exe
+          files: installer-output/GoldScalperAI_Connector_Setup_*.exe
           fail_on_unmatched_files: true
