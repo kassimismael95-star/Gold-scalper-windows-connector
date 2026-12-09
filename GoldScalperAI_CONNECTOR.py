@@ -8,7 +8,7 @@ from GoldScalperAI_BOT.py. Owns only MT5 adapter, local persistence/secret store
 lease, command transport, broker execution and broker-result verification. It contains no strategy policy.
 
 ZERO-TOUCH USE (Windows, Python 3.9+ installed once):
-  1. Run: python GoldScalperAI_CONNECTOR.py
+  1. Run: python connector.py
   2. The connector registers directly with the configured BOT Render URL; no enrollment key is required.
   It then installs its own Python packages, finds (or installs the official) MetaTrader 5, registers with Render,
   registers its branded notification-area app to start at logon, and waits for commands from the web. The app normally runs without an open window.
@@ -20,9 +20,9 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil
 
-VERSION = "5.7.0"
+VERSION = "5.7.1"
 
-BOT_URL = "https://gold-trading-bot-1-15n5.onrender.com"  # Gold Scalper AI BOT on Render
+BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
 MT5_SETUP_URL = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
 
@@ -425,13 +425,41 @@ class SimBroker:
 # This connector contains no entry strategy or position-management policy.
 import importlib.util as _importlib_util
 _BUNDLE_ROOT = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-_BOT_ENGINE_PATH = os.environ.get("GS_BOT_ENGINE_PATH") or os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py")
+
+# Accept both project naming conventions. The BOT source remains the sole owner
+# of strategy and position-management policy; this file only loads that engine.
+_engine_override = os.environ.get("GS_BOT_ENGINE_PATH", "").strip()
+_engine_candidates = ([os.path.abspath(os.path.expandvars(os.path.expanduser(_engine_override)))]
+                      if _engine_override else [])
+_engine_candidates += [
+    os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
+    os.path.join(_BUNDLE_ROOT, "bot.py"),
+]
+_BOT_ENGINE_PATH = next((p for p in _engine_candidates if p and os.path.isfile(p)), None)
+if not _BOT_ENGINE_PATH:
+    raise RuntimeError(
+        "BOT engine not found. Place GoldScalperAI_BOT.py or bot.py beside connector.py, "
+        "or set GS_BOT_ENGINE_PATH to the full engine-file path. Checked: %s" % _engine_candidates
+    )
 _spec = _importlib_util.spec_from_file_location("gold_scalper_bot_engine", _BOT_ENGINE_PATH)
 if _spec is None or _spec.loader is None:
-    raise RuntimeError("GoldScalperAI_BOT.py must be installed beside the connector")
+    raise RuntimeError("BOT engine file cannot be loaded: %s" % _BOT_ENGINE_PATH)
 _bot_engine = _importlib_util.module_from_spec(_spec)
 sys.modules[_spec.name] = _bot_engine
-_spec.loader.exec_module(_bot_engine)
+try:
+    _spec.loader.exec_module(_bot_engine)
+except Exception:
+    sys.modules.pop(_spec.name, None)
+    raise
+_required_engine_api = (
+    "AccountEngine", "Supervisor", "original_equity_tier", "original_raw_score",
+    "original_confidence", "original_dynamic_sl_tp", "original_lot_for_entry",
+    "original_add_position_ok", "momentum_signal", "strategy_gaps", "floor_step",
+    "round_tick", "NeedsOriginalSource", "UnknownOutcome",
+)
+_missing_engine_api = [name for name in _required_engine_api if not hasattr(_bot_engine, name)]
+if _missing_engine_api:
+    raise RuntimeError("Loaded BOT engine is incompatible; missing required API: %s" % ", ".join(_missing_engine_api))
 _bot_engine.log = log
 AccountEngine = _bot_engine.AccountEngine
 Supervisor = _bot_engine.Supervisor
@@ -775,7 +803,7 @@ class Connector:
             # re-enroll/rotate the token just because this computer gained RAM or disk.
             return
         else:
-            url = (BOT_URL or os.environ.get("GS_BOT_URL") or "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")
+            url = (os.environ.get("GS_BOT_URL") or BOT_URL or "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")
             if not url.startswith("https://"):
                 raise RuntimeError("BOT Render URL must use HTTPS")
             self.enroll(url)
