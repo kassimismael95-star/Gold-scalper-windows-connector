@@ -1,6 +1,9 @@
+
+# Gold Scalper AI Windows Connector runtime/build dependencies
+# Install on 64-bit Windows with Python 3.11.
 MetaTrader5>=5.0.45
-requests>=2.32,<3
-psutil>=6,<8
-pystray>=0.19.5,<1
-Pillow>=10,<13
-cryptography>=44,<47
+requests>=2.31,<3
+cryptography>=42
+pystray>=0.19.5
+Pillow>=10
+psutil>=5.9
