@@ -20,7 +20,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil
 
-VERSION = "5.7.1"
+VERSION = "5.7.2"
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
@@ -461,37 +461,6 @@ _missing_engine_api = [name for name in _required_engine_api if not hasattr(_bot
 if _missing_engine_api:
     raise RuntimeError("Loaded BOT engine is incompatible; missing required API: %s" % ", ".join(_missing_engine_api))
 _bot_engine.log = log
-
-# The connector is the final execution boundary for live-account supervision.
-# Older BOT engine revisions may not yet contain the live-validation guard, so
-# enforce the policy here as well. Until the server explicitly sends the JSON
-# boolean true for thresholds_validated, live positions are observation-only:
-# preserve the broker-attached SL/TP and do not close, partially close, trail,
-# or extend targets. This guard affects post-entry management only; it never
-# changes the original entry strategy or entry eligibility.
-_BOT_SUPERVISOR_BASE = _bot_engine.Supervisor
-class _ConnectorSafetySupervisor(_BOT_SUPERVISOR_BASE):
-    @staticmethod
-    def _live_supervisor_validated(engine):
-        return engine.mode != "live" or engine.sup.get("thresholds_validated") is True
-
-    def manage(self, st, pos, tick):
-        if not self._live_supervisor_validated(self.e):
-            st["last_management_reason"] = "LIVE_SUPERVISOR_ADVISORY_UNVALIDATED"
-            self.e._persist_position(st)
-            return
-        return super().manage(st, pos, tick)
-
-    def manage_basket(self, tick):
-        if not self._live_supervisor_validated(self.e):
-            return
-        return super().manage_basket(tick)
-
-# AccountEngine.step() resolves Supervisor from the BOT module's globals.
-# Replacing that class here makes the safety boundary effective for every
-# account worker, including when an older compatible BOT file is bundled.
-_bot_engine.Supervisor = _ConnectorSafetySupervisor
-
 AccountEngine = _bot_engine.AccountEngine
 Supervisor = _bot_engine.Supervisor
 original_equity_tier = _bot_engine.original_equity_tier
@@ -682,15 +651,23 @@ class Connector:
         self.server_time, self.missing, self.stop_evt = None, 0, threading.Event()
         self.handled = set(self.store.kv_get("handled_commands", []))
     def enroll(self, url):
-        iid = self.cfg.get("installation_id") or uuid.uuid4().hex
+        # Persist the installation identity AND client-generated bearer token before
+        # contacting Render. If the HTTP response is lost after the server commits,
+        # the exact same identity/token pair can safely retry registration.
+        saved = self.secrets.load()
+        iid = self.cfg.get("installation_id") or saved.get("installation_id") or uuid.uuid4().hex
+        worker_token = saved.get("worker_token") or secrets.token_urlsafe(40)
+        self.secrets.save({"installation_id": iid, "worker_token": worker_token})
+        atomic_write(self.cfg_path, json.dumps({"url": url, "installation_id": iid}, separators=(",", ":")).encode())
+        self.cfg = {"url": url, "installation_id": iid}
         c = BackendClient(url)
         capacity = max(1, int(resource_report(self.dir, 0).get("effective_capacity", 1)))
-        r = c.call("POST", "/api/v1/workers/register", dict(installation_id=iid, version=VERSION,
-                                                           hostname=socket.gethostname(), capacity=capacity))
+        r = c.call("POST", "/api/v1/workers/register", dict(installation_id=iid, worker_token=worker_token,
+                                                           version=VERSION, hostname=socket.gethostname(), capacity=capacity))
+        if not isinstance(r, dict) or not r.get("worker_id") or r.get("worker_token") != worker_token:
+            raise RuntimeError("Render returned an invalid or mismatched worker registration")
         new_cfg = dict(url=url, installation_id=iid, worker_id=r["worker_id"], capacity=r.get("capacity", capacity))
-        # Persist the returned token before publishing the enrolled config. Both writes
-        # are atomic so a power loss cannot leave a truncated credential file.
-        self.secrets.save({"worker_token": r["worker_token"]})
+        self.secrets.save({"installation_id": iid, "worker_token": worker_token})
         atomic_write(self.cfg_path, json.dumps(new_cfg, separators=(",", ":")).encode())
         self.cfg = new_cfg
         print("enrolled as worker", r["worker_id"])
@@ -829,7 +806,7 @@ class Connector:
     def auto_enroll(self):
         requested_capacity = max(1, int(resource_report(self.dir, len(self.runners)).get("effective_capacity", 1)))
         has_token = bool(self.secrets.load().get("worker_token"))
-        if self.cfg.get("url") and has_token:
+        if self.cfg.get("url") and self.cfg.get("worker_id") and has_token:
             # Capacity is refreshed on every heartbeat from measured resources. Do not
             # re-enroll/rotate the token just because this computer gained RAM or disk.
             return
