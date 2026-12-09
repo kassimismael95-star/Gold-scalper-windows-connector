@@ -8,12 +8,11 @@ from GoldScalperAI_BOT.py. Owns only MT5 adapter, local persistence/secret store
 lease, command transport, broker execution and broker-result verification. It contains no strategy policy.
 
 ZERO-TOUCH USE (Windows, Python 3.9+ installed once):
-  1. Put your Render address and enrollment key in the two constants BOT_URL / ENROLL_KEY below
-     (or set GS_BOT_URL / GS_ENROLL_KEY, or just answer the two prompts on first run).
-  2. Double-click / run:  python gold_scalper_connector.py
-  It then installs its own Python packages, finds (or installs the official) MetaTrader 5, enrolls with Render,
+  1. Run: python GoldScalperAI_CONNECTOR.py
+  2. The connector registers directly with the configured BOT Render URL; no enrollment key is required.
+  It then installs its own Python packages, finds (or installs the official) MetaTrader 5, registers with Render,
   registers its branded notification-area app to start at logon, and waits for commands from the web. The app normally runs without an open window.
-Other commands: status | install-startup | uninstall-startup | selftest | enroll --url U --token T
+Other commands: status | install-startup | uninstall-startup | selftest
 
 One connector installation supervises isolated account workers. Render schedules accounts across all registered computers using reported RAM, disk and CPU headroom. Each account worker has its own MT5 terminal copy, engine instance and SQLite state database.
 
@@ -23,8 +22,7 @@ import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil
 
 VERSION = "5.7.0"
 
-BOT_URL = ""        # e.g. "https://your-bot.onrender.com"
-ENROLL_KEY = ""     # same value as WORKER_ENROLL_KEY on Render
+BOT_URL = "https://gold-trading-bot-1-15n5.onrender.com"  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
 MT5_SETUP_URL = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
 
@@ -624,11 +622,11 @@ class Connector:
         self.runners = {}
         self.server_time, self.missing, self.stop_evt = None, 0, threading.Event()
         self.handled = set(self.store.kv_get("handled_commands", []))
-    def enroll(self, url, enroll_token):
+    def enroll(self, url):
         iid = self.cfg.get("installation_id") or uuid.uuid4().hex
         c = BackendClient(url)
         capacity = max(1, int(resource_report(self.dir, 0).get("effective_capacity", 1)))
-        r = c.call("POST", "/api/v1/workers/register", dict(enroll_token=enroll_token, installation_id=iid, version=VERSION,
+        r = c.call("POST", "/api/v1/workers/register", dict(installation_id=iid, version=VERSION,
                                                            hostname=socket.gethostname(), capacity=capacity))
         new_cfg = dict(url=url, installation_id=iid, worker_id=r["worker_id"], capacity=r.get("capacity", capacity))
         # Persist the returned token before publishing the enrolled config. Both writes
@@ -777,9 +775,10 @@ class Connector:
             # re-enroll/rotate the token just because this computer gained RAM or disk.
             return
         else:
-            url = BOT_URL or os.environ.get("GS_BOT_URL") or input("Bot (Render) URL: ").strip()
-            key = ENROLL_KEY or os.environ.get("GS_ENROLL_KEY") or input("Enrollment key: ").strip()
-            self.enroll(url, key)
+            url = (BOT_URL or os.environ.get("GS_BOT_URL") or "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")
+            if not url.startswith("https://"):
+                raise RuntimeError("BOT Render URL must use HTTPS")
+            self.enroll(url)
         if platform.system() == "Windows":
             try:
                 startup(True)
@@ -945,7 +944,7 @@ class Connector:
             except ApiError as e:
                 log.warning("backend rejected request: %s", e)
                 delay = 60 if e.status in (401, 403) else backoff
-                if e.status in (401, 403): log.error("worker credentials rejected; administrator re-enrollment required")
+                if e.status in (401, 403): log.error("worker credentials rejected; installation may need administrator recovery")
             except Exception as e:
                 log.warning("backend unreachable (%s); account workers continue locally under lease limits", e)
                 backoff = min(60, backoff * 2); delay = backoff
@@ -1233,61 +1232,29 @@ def startup(install):
 # SECTION 8A - Windows desktop shell (notification-area app; no persistent window)
 # =============================================================================
 def _first_run_enrollment_dialog(connector):
-    """One-time branded setup dialog; never shown again after successful enrollment."""
+    """Connect directly to the configured BOT Render service without a key prompt."""
     if connector.cfg.get("url") and connector.secrets.load().get("worker_token"):
         return True
-    url_default = BOT_URL or os.environ.get("GS_BOT_URL", "")
-    key_default = ENROLL_KEY or os.environ.get("GS_ENROLL_KEY", "")
-    if url_default and key_default:
-        connector.enroll(url_default, key_default)
+    url = (BOT_URL or os.environ.get("GS_BOT_URL") or "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")
+    if not url.startswith("https://"):
+        log.error("BOT URL must use HTTPS")
+        return False
+    try:
+        connector.enroll(url)
         if platform.system() == "Windows":
             try: startup(True)
-            except Exception as exc: log.error("enrollment succeeded but Windows startup registration failed: %s", exc)
+            except Exception as exc: log.error("registration succeeded but Windows startup registration failed: %s", exc)
         return True
-    try:
-        import tkinter as tk
-        from tkinter import ttk, messagebox
-        root = tk.Tk()
-        root.title("Gold Scalper AI - Connect this computer")
-        root.geometry("470x310")
-        root.resizable(False, False)
-        root.configure(bg="#111318")
-        try: root.iconbitmap(os.path.join(_BUNDLE_ROOT, "GoldScalperAI.ico"))
-        except Exception: pass
-        tk.Label(root, text="GOLD SCALPER AI", bg="#111318", fg="#e8b94d", font=("Segoe UI", 18, "bold")).pack(pady=(22, 4))
-        tk.Label(root, text="Register this computer with your Render BOT", bg="#111318", fg="#c6c8ce", font=("Segoe UI", 9)).pack(pady=(0, 18))
-        frame = tk.Frame(root, bg="#111318"); frame.pack(fill="x", padx=30)
-        tk.Label(frame, text="Render BOT URL", bg="#111318", fg="#f0f0f0", anchor="w").pack(fill="x")
-        url_var = tk.StringVar(value=url_default)
-        url_entry = tk.Entry(frame, textvariable=url_var, bg="#20232b", fg="white", insertbackground="white", relief="flat")
-        url_entry.pack(fill="x", ipady=8, pady=(4, 12))
-        tk.Label(frame, text="One-time enrollment key", bg="#111318", fg="#f0f0f0", anchor="w").pack(fill="x")
-        key_var = tk.StringVar(value=key_default)
-        key_entry = tk.Entry(frame, textvariable=key_var, show="•", bg="#20232b", fg="white", insertbackground="white", relief="flat")
-        key_entry.pack(fill="x", ipady=8, pady=(4, 12))
-        result = {"ok": False}
-        def submit():
-            url, key = url_var.get().strip().rstrip("/"), key_var.get().strip()
-            if not url.startswith("https://") or not key:
-                messagebox.showerror("Check details", "Enter the HTTPS Render BOT URL and enrollment key.", parent=root); return
-            try:
-                connector.enroll(url, key)
-            except Exception as exc:
-                messagebox.showerror("Connection failed", str(exc), parent=root)
-                return
-            if platform.system() == "Windows":
-                try: startup(True)
-                except Exception as exc:
-                    log.error("enrollment succeeded but Windows startup registration failed: %s", exc)
-                    messagebox.showwarning("Startup not registered", "This computer is connected for this session, but automatic startup could not be registered. Run the app again or install startup manually.\n\n%s" % exc, parent=root)
-            result["ok"] = True
-            root.destroy()
-        tk.Button(root, text="CONNECT THIS COMPUTER", command=submit, bg="#c99b35", fg="#111318", activebackground="#e0b64f", relief="flat", font=("Segoe UI", 10, "bold"), padx=18, pady=10).pack(pady=8)
-        root.protocol("WM_DELETE_WINDOW", root.destroy)
-        root.mainloop()
-        return result["ok"]
     except Exception as exc:
-        log.exception("first-run setup window could not be displayed: %s", exc)
+        log.exception("direct BOT registration failed: %s", exc)
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk(); root.withdraw()
+            messagebox.showerror("Gold Scalper AI", "Could not connect to the BOT Render service. Check the BOT deployment and try again.\n\n%s" % exc)
+            root.destroy()
+        except Exception:
+            pass
         return False
 
 
@@ -1718,7 +1685,7 @@ def selftest():
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="gold_scalper_connector")
     sub = ap.add_subparsers(dest="cmd")
-    en = sub.add_parser("enroll"); en.add_argument("--url", required=True); en.add_argument("--token", required=True)
+    en = sub.add_parser("enroll"); en.add_argument("--url", default=BOT_URL)
     for n in ("run", "desktop", "status", "install-startup", "uninstall-startup", "selftest"):
         sub.add_parser(n)
     aw = sub.add_parser("account-worker")
@@ -1737,7 +1704,7 @@ def main(argv=None):
     setup_logging()
     c = Connector()
     if a.cmd == "enroll":
-        c.enroll(a.url, a.token)
+        c.enroll(a.url or BOT_URL)
     elif a.cmd == "status":
         print(json.dumps(dict(version=VERSION, enrolled=bool(c.cfg.get("url")), data_dir=c.dir, terminals=find_terminals(),
                               strategy_gaps=strategy_gaps(), open_state_positions=sum(len(StateStore(os.path.join(c._account_dir(a), "state.db")).all_pos()) for a in os.listdir(c._account_dirs()) if os.path.exists(os.path.join(c._account_dir(a), "state.db")))), indent=2))
