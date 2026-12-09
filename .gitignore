@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets and configuration
+.env
+.env.*
+!.env.example
+secrets.bin
+config.json
+*.key
+*.pem
+
+# Connector runtime data
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.lock
+
+# Build output
+build/
+dist/
+*.spec.bak
+*.exe
+*.msi
+
+# Tests
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Editors
+.vscode/
+.idea/
+.DS_Store
