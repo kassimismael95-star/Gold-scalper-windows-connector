@@ -1,0 +1,176 @@
+name: Build Gold Scalper AI Windows Installer
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows 64-bit Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout connector repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Download compatible BOT engine
+        shell: powershell
+        env:
+          ENGINE_URL: ${{ vars.BOT_ENGINE_RAW_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ENGINE_URL)) {
+            throw "Missing repository variable BOT_ENGINE_RAW_URL"
+          }
+
+          Invoke-WebRequest `
+            -Uri $env:ENGINE_URL `
+            -OutFile "GoldScalperAI_BOT.py"
+
+          if (!(Test-Path "GoldScalperAI_BOT.py")) {
+            throw "BOT engine download failed"
+          }
+
+          if ((Get-Item "GoldScalperAI_BOT.py").Length -lt 10000) {
+            throw "Downloaded BOT engine is unexpectedly small"
+          }
+
+      - name: Check required BOT engine functions
+        shell: powershell
+        run: |
+          @'
+          import ast
+          from pathlib import Path
+
+          source = Path("GoldScalperAI_BOT.py").read_text(encoding="utf-8")
+          tree = ast.parse(source)
+
+          names = {
+              node.name for node in tree.body
+              if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+          }
+
+          required = {
+              "AccountEngine",
+              "Supervisor",
+              "original_equity_tier",
+              "original_raw_score",
+              "original_confidence",
+              "original_dynamic_sl_tp",
+              "original_lot_for_entry",
+              "original_add_position_ok",
+              "momentum_signal",
+              "strategy_gaps",
+              "floor_step",
+              "round_tick",
+              "NeedsOriginalSource",
+              "UnknownOutcome",
+          }
+
+          missing = sorted(required - names)
+
+          if missing:
+              raise SystemExit(
+                  "BOT engine is incompatible. Missing: "
+                  + ", ".join(missing)
+              )
+
+          print("BOT engine compatibility names verified.")
+          '@ | Set-Content check_engine.py
+
+          python check_engine.py
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install "pyinstaller>=6.10,<7"
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile GoldScalperAI_CONNECTOR.py
+          python -m py_compile GoldScalperAI_BOT.py
+
+      - name: Run connector self-tests
+        run: |
+          python GoldScalperAI_CONNECTOR.py selftest
+
+      - name: Build standalone Windows executable
+        run: |
+          pyinstaller --clean --noconfirm GoldScalperAI.spec
+
+      - name: Verify packaged executable
+        shell: powershell
+        run: |
+          if (!(Test-Path "dist\GoldScalperAI_CONNECTOR.exe")) {
+            throw "Windows executable was not created"
+          }
+
+          & ".\dist\GoldScalperAI_CONNECTOR.exe" selftest
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Packaged connector self-test failed"
+          }
+
+      - name: Install Inno Setup
+        run: |
+          choco install innosetup --yes --no-progress
+
+      - name: Create installer output directory
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist\installer"
+
+      - name: Build Windows installer
+        shell: powershell
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+
+          if (!(Test-Path $iscc)) {
+            throw "Inno Setup compiler not found"
+          }
+
+          & $iscc /Qp installer.iss
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed"
+          }
+
+      - name: Verify installer
+        shell: powershell
+        run: |
+          $installer = "dist\installer\GoldScalperAI-Worker-Setup.exe"
+
+          if (!(Test-Path $installer)) {
+            throw "Final Windows installer was not created"
+          }
+
+          Write-Host "Installer created successfully."
+          Get-Item $installer | Format-List Name, Length
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldScalperAI-Windows-Installer
+          path: dist/installer/GoldScalperAI-Worker-Setup.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/installer/GoldScalperAI-Worker-Setup.exe
+          generate_release_notes: true
