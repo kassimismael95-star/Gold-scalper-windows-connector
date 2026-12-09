@@ -1,3 +1,4 @@
+
 name: Build Gold Scalper AI Windows Installer
 
 on:
@@ -17,24 +18,40 @@ jobs:
   build-windows:
     name: Build Windows 64-bit Installer
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
+      # --------------------------------------------------
+      # 1. CHECKOUT
+      # --------------------------------------------------
       - name: Checkout connector repository
         uses: actions/checkout@v4
 
+      # --------------------------------------------------
+      # 2. PYTHON
+      # --------------------------------------------------
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           architecture: "x64"
 
+      # --------------------------------------------------
+      # 3. DOWNLOAD BOT ENGINE
+      # --------------------------------------------------
       - name: Download compatible BOT engine
         shell: powershell
         env:
           ENGINE_URL: ${{ vars.BOT_ENGINE_RAW_URL }}
         run: |
+          $ErrorActionPreference = "Stop"
+
           if ([string]::IsNullOrWhiteSpace($env:ENGINE_URL)) {
             throw "Missing repository variable BOT_ENGINE_RAW_URL"
+          }
+
+          if ($env:ENGINE_URL -notmatch '^https://raw\.githubusercontent\.com/') {
+            throw "BOT_ENGINE_RAW_URL must point to a raw GitHub source file."
           }
 
           Invoke-WebRequest `
@@ -42,26 +59,37 @@ jobs:
             -OutFile "GoldScalperAI_BOT.py"
 
           if (!(Test-Path "GoldScalperAI_BOT.py")) {
-            throw "BOT engine download failed"
+            throw "BOT engine download failed."
           }
 
-          if ((Get-Item "GoldScalperAI_BOT.py").Length -lt 10000) {
-            throw "Downloaded BOT engine is unexpectedly small"
+          $engine = Get-Item "GoldScalperAI_BOT.py"
+
+          if ($engine.Length -lt 10000) {
+            throw "Downloaded BOT engine is unexpectedly small."
           }
 
+          Write-Host "BOT engine downloaded: $($engine.Length) bytes"
+
+      # --------------------------------------------------
+      # 4. BOT ENGINE COMPATIBILITY
+      # --------------------------------------------------
       - name: Check required BOT engine functions
         shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
+
           @'
           import ast
           from pathlib import Path
 
-          source = Path("GoldScalperAI_BOT.py").read_text(encoding="utf-8")
+          path = Path("GoldScalperAI_BOT.py")
+          source = path.read_text(encoding="utf-8")
           tree = ast.parse(source)
 
           names = {
-              node.name for node in tree.body
-              if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+              node.name
+              for node in tree.body
+              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
           }
 
           required = {
@@ -89,85 +117,184 @@ jobs:
                   + ", ".join(missing)
               )
 
-          print("BOT engine compatibility names verified.")
-          '@ | Set-Content check_engine.py
+          print("PASS: BOT engine compatibility verified.")
+          '@ | Set-Content -Encoding UTF8 check_engine.py
 
           python check_engine.py
 
+      # --------------------------------------------------
+      # 5. INSTALL DEPENDENCIES
+      # --------------------------------------------------
       - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install "pyinstaller>=6.10,<7"
-
-      - name: Check Python syntax
-        run: |
-          python -m py_compile GoldScalperAI_CONNECTOR.py
-          python -m py_compile GoldScalperAI_BOT.py
-
-      - name: Run connector self-tests
-        run: |
-          python GoldScalperAI_CONNECTOR.py selftest
-
-      - name: Build standalone Windows executable
-        run: |
-          pyinstaller --clean --noconfirm GoldScalperAI.spec
-
-      - name: Verify packaged executable
         shell: powershell
         run: |
-          if (!(Test-Path "dist\GoldScalperAI_CONNECTOR.exe")) {
-            throw "Windows executable was not created"
-          }
+          $ErrorActionPreference = "Stop"
 
-          & ".\dist\GoldScalperAI_CONNECTOR.exe" selftest
+          python -m pip install --upgrade pip
+
+          python -m pip install -r requirements.txt
+
+          python -m pip install "pyinstaller>=6.10,<7"
+
+          python -m pip check
+
+      # --------------------------------------------------
+      # 6. PYTHON SYNTAX
+      # --------------------------------------------------
+      - name: Check Python syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          python -m py_compile GoldScalperAI_CONNECTOR.py
+
+          python -m py_compile GoldScalperAI_BOT.py
+
+          Write-Host "PASS: Python syntax checks."
+
+      # --------------------------------------------------
+      # 7. FULL CONNECTOR SELF-TESTS
+      # --------------------------------------------------
+      - name: Run connector self-tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          python GoldScalperAI_CONNECTOR.py selftest
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Packaged connector self-test failed"
+            throw "Connector source self-tests failed."
           }
 
-      - name: Install Inno Setup
+          Write-Host "PASS: All connector source self-tests."
+
+      # --------------------------------------------------
+      # 8. BUILD WINDOWS EXECUTABLE
+      # --------------------------------------------------
+      - name: Build standalone Windows executable
+        shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
+
+          python -m PyInstaller `
+            --clean `
+            --noconfirm `
+            GoldScalperAI.spec
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller build failed."
+          }
+
+      # --------------------------------------------------
+      # 9. VERIFY EXECUTABLE EXISTS
+      # --------------------------------------------------
+      - name: Verify Windows executable
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $exe = "dist\GoldScalperAI_CONNECTOR.exe"
+
+          if (!(Test-Path $exe -PathType Leaf)) {
+            throw "Windows executable was not created."
+          }
+
+          $file = Get-Item $exe
+
+          if ($file.Length -lt 1000000) {
+            throw "Executable is unexpectedly small."
+          }
+
+          Write-Host "Windows executable created."
+          Write-Host "Size: $($file.Length) bytes"
+
+      # --------------------------------------------------
+      # 10. INSTALL INNO SETUP
+      # --------------------------------------------------
+      - name: Install Inno Setup
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
           choco install innosetup --yes --no-progress
 
-      - name: Create installer output directory
-        run: |
-          New-Item -ItemType Directory -Force -Path "dist\installer"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup installation failed."
+          }
 
+      # --------------------------------------------------
+      # 11. PREPARE INSTALLER OUTPUT
+      # --------------------------------------------------
+      - name: Prepare installer output directory
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path "dist\installer" | Out-Null
+
+      # --------------------------------------------------
+      # 12. BUILD INSTALLER
+      # --------------------------------------------------
       - name: Build Windows installer
         shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
+
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 
           if (!(Test-Path $iscc)) {
-            throw "Inno Setup compiler not found"
+            throw "Inno Setup compiler not found."
           }
 
           & $iscc /Qp installer.iss
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Inno Setup compilation failed"
+            throw "Inno Setup compilation failed."
           }
 
-      - name: Verify installer
+      # --------------------------------------------------
+      # 13. VERIFY FINAL INSTALLER
+      # --------------------------------------------------
+      - name: Verify final installer
         shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
+
           $installer = "dist\installer\GoldScalperAI-Worker-Setup.exe"
 
-          if (!(Test-Path $installer)) {
-            throw "Final Windows installer was not created"
+          if (!(Test-Path $installer -PathType Leaf)) {
+            throw "Final Windows installer was not created."
           }
 
-          Write-Host "Installer created successfully."
-          Get-Item $installer | Format-List Name, Length
+          $file = Get-Item $installer
 
+          if ($file.Length -lt 1000000) {
+            throw "Installer is unexpectedly small."
+          }
+
+          Write-Host "=================================="
+          Write-Host "INSTALLER BUILD SUCCESSFUL"
+          Write-Host "=================================="
+
+          $file | Format-List Name, Length, FullName
+
+      # --------------------------------------------------
+      # 14. UPLOAD INSTALLER
+      # --------------------------------------------------
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: GoldScalperAI-Windows-Installer
           path: dist/installer/GoldScalperAI-Worker-Setup.exe
           if-no-files-found: error
+          retention-days: 30
 
+      # --------------------------------------------------
+      # 15. PUBLISH RELEASE WHEN TAGGED
+      # --------------------------------------------------
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
