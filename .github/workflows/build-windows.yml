@@ -46,7 +46,7 @@ jobs:
             'GoldScalperAI_Installer.iss',
             'requirements.txt'
           )) {
-            if (-not (Test-Path $file -PathType Leaf)) {
+            if (!(Test-Path $file -PathType Leaf)) {
               throw "Required build file is missing: $file"
             }
           }
@@ -71,9 +71,7 @@ jobs:
             throw 'BOT_ENGINE_RAW_URL must be a raw.githubusercontent.com URL.'
           }
 
-          Invoke-WebRequest `
-            -Uri $env:ENGINE_URL `
-            -OutFile 'GoldScalperAI_BOT.py'
+          Invoke-WebRequest -Uri $env:ENGINE_URL -OutFile 'GoldScalperAI_BOT.py'
 
           if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) {
             throw 'BOT engine download failed.'
@@ -96,23 +94,17 @@ jobs:
           import ast
           from pathlib import Path
 
-          source = Path("GoldScalperAI_BOT.py").read_text(
-              encoding="utf-8-sig"
-          )
-
+          source = Path("GoldScalperAI_BOT.py").read_text(encoding="utf-8-sig")
           tree = ast.parse(source)
 
           names = {
               node.name
               for node in tree.body
-              if isinstance(
-                  node,
-                  (
-                      ast.FunctionDef,
-                      ast.AsyncFunctionDef,
-                      ast.ClassDef
-                  )
-              )
+              if isinstance(node, (
+                  ast.FunctionDef,
+                  ast.AsyncFunctionDef,
+                  ast.ClassDef
+              ))
           }
 
           required = {
@@ -157,11 +149,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           python -m pip install --upgrade pip
-
           python -m pip install -r requirements.txt
-
           python -m pip install 'pyinstaller>=6.10,<7'
-
           python -m pip check
 
           if ($LASTEXITCODE -ne 0) {
@@ -174,15 +163,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           python -m py_compile "$env:CONNECTOR_SOURCE"
-
           if ($LASTEXITCODE -ne 0) {
-            throw 'Connector Python syntax check failed.'
+            throw 'Connector syntax check failed.'
           }
 
           python -m py_compile GoldScalperAI_BOT.py
-
           if ($LASTEXITCODE -ne 0) {
-            throw 'BOT engine Python syntax check failed.'
+            throw 'BOT engine syntax check failed.'
           }
 
           Write-Host 'PASS: Python syntax checks.'
@@ -205,8 +192,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          Remove-Item -Recurse -Force build, dist `
-            -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force build, dist -ErrorAction SilentlyContinue
 
           python -m PyInstaller `
             --noconfirm `
@@ -253,26 +239,44 @@ jobs:
 
           Write-Host "Standalone application created: $app"
 
-      - name: Verify bundled BOT engine and runtime files
+      - name: Verify packaged application files
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
           $folder = 'dist\GoldScalperAI_Connector'
 
-          foreach ($file in @(
-            'GoldScalperAI_Connector.exe',
-            'GoldScalperAI_BOT.py',
-            'GoldScalperAI.ico'
-          )) {
-            $path = Join-Path $folder $file
+          $exe = Join-Path $folder 'GoldScalperAI_Connector.exe'
 
-            if (!(Test-Path $path -PathType Leaf)) {
-              throw "Required packaged file is missing: $path"
-            }
+          if (!(Test-Path $exe -PathType Leaf)) {
+            throw 'Connector executable is missing.'
           }
 
-          Write-Host 'PASS: Required application files are packaged.'
+          $bot = Get-ChildItem `
+            -Path $folder `
+            -Filter 'GoldScalperAI_BOT.py' `
+            -File `
+            -Recurse |
+            Select-Object -First 1
+
+          if (!$bot) {
+            throw 'BOT engine was not included in the PyInstaller application.'
+          }
+
+          $icon = Get-ChildItem `
+            -Path $folder `
+            -Filter 'GoldScalperAI.ico' `
+            -File `
+            -Recurse |
+            Select-Object -First 1
+
+          if (!$icon) {
+            throw 'Application icon was not included in the PyInstaller application.'
+          }
+
+          Write-Host "PASS: Connector EXE: $exe"
+          Write-Host "PASS: BOT engine: $($bot.FullName)"
+          Write-Host "PASS: Icon: $($icon.FullName)"
 
       - name: Install Inno Setup 6
         shell: pwsh
@@ -285,7 +289,7 @@ jobs:
             throw 'Inno Setup installation failed.'
           }
 
-      - name: Build one-click Windows installer
+      - name: Build Windows installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -297,8 +301,8 @@ jobs:
             Test-Path $_ -PathType Leaf
           } | Select-Object -First 1
 
-          if (-not $iscc) {
-            throw 'Inno Setup compiler ISCC.exe was not found.'
+          if (!$iscc) {
+            throw 'Inno Setup compiler was not found.'
           }
 
           & $iscc /Qp 'GoldScalperAI_Installer.iss'
@@ -313,7 +317,7 @@ jobs:
             -File |
             Select-Object -First 1
 
-          if (-not $installer) {
+          if (!$installer) {
             throw 'Expected installer EXE was not produced.'
           }
 
@@ -321,7 +325,7 @@ jobs:
             throw 'Installer EXE is unexpectedly small.'
           }
 
-          Write-Host "Installer ready: $($installer.FullName)"
+          Write-Host "PASS: Installer created: $($installer.FullName)"
           Write-Host "Installer size: $($installer.Length) bytes"
 
       - name: Publish installer on GitHub Releases
