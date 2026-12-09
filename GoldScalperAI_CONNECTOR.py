@@ -18,7 +18,7 @@ One connector installation supervises isolated account workers. Render schedules
 
 """
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
-import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil
+import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
 VERSION = "5.7.2"
 
@@ -682,18 +682,35 @@ class Connector:
         self.server_time, self.missing, self.stop_evt = None, 0, threading.Event()
         self.handled = set(self.store.kv_get("handled_commands", []))
     def enroll(self, url):
-        iid = self.cfg.get("installation_id") or uuid.uuid4().hex
+        """Idempotent worker enrollment; retries reuse the same installation identity/token."""
+        saved = self.secrets.load() or {}
+        iid = self.cfg.get("installation_id") or saved.get("installation_id") or uuid.uuid4().hex
+        worker_token = saved.get("worker_token") or secrets.token_urlsafe(48)
+        # Save identity and client-generated token BEFORE contacting Render. If the
+        # server commits registration but the response is lost, the next attempt
+        # presents the same pair and the server can return the same worker record.
+        self.secrets.save({"installation_id": iid, "worker_token": worker_token})
+        partial_cfg = dict(url=url, installation_id=iid)
+        atomic_write(self.cfg_path, json.dumps(partial_cfg, separators=(",", ":")).encode())
+        self.cfg = partial_cfg
         c = BackendClient(url)
         capacity = max(1, int(resource_report(self.dir, 0).get("effective_capacity", 1)))
-        r = c.call("POST", "/api/v1/workers/register", dict(installation_id=iid, version=VERSION,
-                                                           hostname=socket.gethostname(), capacity=capacity))
-        new_cfg = dict(url=url, installation_id=iid, worker_id=r["worker_id"], capacity=r.get("capacity", capacity))
-        # Persist the returned token before publishing the enrolled config. Both writes
-        # are atomic so a power loss cannot leave a truncated credential file.
-        self.secrets.save({"worker_token": r["worker_token"]})
+        r = c.call("POST", "/api/v1/workers/register", dict(
+            installation_id=iid, worker_token=worker_token, version=VERSION,
+            hostname=socket.gethostname(), capacity=capacity))
+        returned_token = r.get("worker_token")
+        worker_id = r.get("worker_id")
+        if not worker_id or not returned_token:
+            raise RuntimeError("Render worker registration returned an invalid worker identity/token")
+        # New BOT releases echo the client token for retry-safe idempotent enrollment.
+        # Older compatible BOT releases issue their own token; accept and persist that
+        # authoritative server token so first-time enrollment remains backward compatible.
+        new_cfg = dict(url=url, installation_id=iid, worker_id=worker_id,
+                       capacity=r.get("capacity", capacity))
+        self.secrets.save({"installation_id": iid, "worker_token": str(returned_token)})
         atomic_write(self.cfg_path, json.dumps(new_cfg, separators=(",", ":")).encode())
         self.cfg = new_cfg
-        print("enrolled as worker", r["worker_id"])
+        print("enrolled as worker", worker_id)
     def finish_command(self, cid, status, detail):
         # Persist result before attempting network delivery; retry until the server acknowledges it.
         self.store.kv_set("command_result:" + str(cid), {"status": status, "detail": detail, "created_at": time.time()})
@@ -828,8 +845,10 @@ class Connector:
         return r
     def auto_enroll(self):
         requested_capacity = max(1, int(resource_report(self.dir, len(self.runners)).get("effective_capacity", 1)))
-        has_token = bool(self.secrets.load().get("worker_token"))
-        if self.cfg.get("url") and has_token:
+        saved_secrets = self.secrets.load() or {}
+        has_token = bool(saved_secrets.get("worker_token"))
+        has_worker_id = bool(self.cfg.get("worker_id"))
+        if self.cfg.get("url") and has_token and has_worker_id:
             # Capacity is refreshed on every heartbeat from measured resources. Do not
             # re-enroll/rotate the token just because this computer gained RAM or disk.
             return
