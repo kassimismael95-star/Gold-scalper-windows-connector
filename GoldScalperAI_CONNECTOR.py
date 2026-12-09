@@ -172,15 +172,38 @@ class StateStore:
         self._x("UPDATE intents SET status=? WHERE id=?", (status, iid))
 
 def ensure_package(module, pip_name):
-    """Import a package, installing it with pip for the current user if it is missing."""
+    """Load a runtime dependency safely in source and frozen builds.
+
+    In a PyInstaller executable, sys.executable points to this EXE, not to
+    python.exe. Running ``sys.executable -m pip`` therefore re-launches this
+    application with pip arguments and causes the Windows first-run failure.
+    Frozen builds must contain their dependencies at build time; never try to
+    mutate/install packages into a one-file executable at runtime.
+    """
     import importlib
     try:
         return importlib.import_module(module)
-    except ImportError:
-        print("installing %s ..." % pip_name)
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--user", "--quiet", pip_name])
+    except (ImportError, ModuleNotFoundError) as exc:
+        if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+            raise RuntimeError(
+                "Required component '%s' is missing from this Gold Scalper AI "
+                "Connector build. Rebuild the installer with the required "
+                "packages bundled (requests, MetaTrader5, psutil, pystray, Pillow). "
+                "The packaged application will not run pip or modify itself. "
+                "Original import error: %s" % (pip_name, exc)
+            ) from exc
+        print("Installing %s for the current Python user ..." % pip_name)
+        subprocess.check_call([
+            sys.executable, "-m", "pip", "install", "--user", "--quiet", pip_name
+        ])
         importlib.invalidate_caches()
-        return importlib.import_module(module)
+        try:
+            return importlib.import_module(module)
+        except ImportError as retry_exc:
+            raise RuntimeError(
+                "Package '%s' was installed but module '%s' still cannot be imported: %s"
+                % (pip_name, module, retry_exc)
+            ) from retry_exc
 
 class UnknownOutcome(Exception):
     pass
