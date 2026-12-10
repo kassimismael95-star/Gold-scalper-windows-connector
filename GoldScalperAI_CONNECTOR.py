@@ -20,7 +20,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.7.2"
+VERSION = "5.8.0"
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
@@ -906,8 +906,43 @@ class Connector:
                            active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION))
         return report
 
+    @staticmethod
+    def _broker_identity(server, login):
+        try:
+            login = str(int(str(login).strip()))
+        except (TypeError, ValueError):
+            login = str(login or "").strip()
+        return (str(server or "").strip().casefold(), login)
+
+    def _identity_owned_by_other_local_worker(self, aid, assignment):
+        identity = self._broker_identity(assignment.get("server"), assignment.get("login"))
+        if not all(identity):
+            return False
+        # Defense in depth: Render's durable identity lock is authoritative, while
+        # this local check prevents two account subprocesses on one PC from opening
+        # the same MT5 login if a stale/incorrect assignment is ever delivered.
+        for other_id, proc in list(self.runners.items()):
+            if str(other_id) == str(aid) or proc.poll() is not None:
+                continue
+            status = self._read_status(other_id) or {}
+            if not status:
+                try:
+                    path = os.path.join(self._account_dir(other_id), "assignment.json")
+                    if os.path.isfile(path):
+                        with open(path, encoding="utf-8") as f:
+                            status = json.load(f)
+                except Exception:
+                    status = {}
+            other_identity = self._broker_identity(status.get("server"), status.get("login"))
+            if other_identity == identity:
+                log.error("refusing account %s: MT5 identity is already held locally by account %s", aid, other_id)
+                return True
+        return False
+
     def _spawn_account(self, assignment):
         aid = str(assignment["account_id"])
+        if self._identity_owned_by_other_local_worker(aid, assignment):
+            return
         if aid in self.runners and self.runners[aid].poll() is None:
             self._write_assignment(aid, assignment)
             return
@@ -1656,6 +1691,12 @@ def selftest():
     b2.move(2000.0); e2.step()
     check("no re-entry after CLOSE_ALL", not b2.pos)
     st, det = e2.handle_command("STOP"); check("STOP confirmed", st == "confirmed")
+    b_emergency, e_emergency = mk()
+    for i in range(3): b_emergency.move(2000.0); e_emergency.step()
+    _emergency_before = len(b_emergency.pos)
+    _emergency_status, _emergency_detail = e_emergency.handle_command("EMERGENCY_STOP")
+    check("EMERGENCY_STOP pauses entries without closing managed positions",
+          _emergency_status == "confirmed" and len(b_emergency.pos) == _emergency_before and e_emergency.local_stop)
     # lease expiry blocks entries
     b5, e5 = mk(); e5.lease_deadline = time.monotonic() - 1; e5.last_entry_ts = 0
     for i in range(3): b5.move(2000.0); e5.step()
@@ -1738,7 +1779,9 @@ def selftest():
             _tx.exec("INSERT INTO users(id,is_active,created_at,updated_at) VALUES('scheduler-user',1,?,?)", (_ts, _ts))
             for _i in (1, 2):
                 _tx.exec("INSERT INTO accounts(id,user_id,server,login,enc_password,mode,desired_state,mode_mismatch,is_active,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                         ("scheduler-account-%s" % _i, "scheduler-user", "DemoServer", str(7000 + _i), "encrypted", "demo", "STOPPED", 0, 1, _ts + _i))
+                         ("scheduler-account-%s" % _i, "scheduler-user", "DemoServer", str(7000 + _i), "encrypted", "demo", "RUNNING", 0, 1, _ts + _i))
+            _tx.exec("INSERT INTO accounts(id,user_id,server,login,enc_password,mode,desired_state,mode_mismatch,is_active,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                     ("scheduler-account-stopped", "scheduler-user", "DemoServer", "7999", "encrypted", "demo", "STOPPED", 0, 1, _ts + 3))
             class _Req: pass
             _ra = _Req(); _ra.worker = _tx.one("SELECT * FROM workers WHERE id='worker-a'")
             _ra.json = {"version": VERSION, "worker_info": {"effective_capacity": 2, "draining": False, "mt5_ready": True, "free_disk_bytes": 100000000000, "available_ram_bytes": 8000000000, "cpu_percent": 5.0}, "holding": [], "accounts": [], "events": []}
@@ -1747,7 +1790,9 @@ def selftest():
             _rb = _Req(); _rb.worker = _tx.one("SELECT * FROM workers WHERE id='worker-b'")
             _rb.json = {"version": VERSION, "worker_info": {"effective_capacity": 2, "draining": False, "mt5_ready": True, "free_disk_bytes": 100000000000, "available_ram_bytes": 8000000000, "cpu_percent": 5.0}, "holding": [], "accounts": [], "events": []}
             _placed_b = _bot.heartbeat(_tx, _rb)
-        check("Render resource scheduler distributes customers across two controllers", len(_placed_a["assignments"]) == 1 and len(_placed_b["assignments"]) == 1 and _placed_a["assignments"][0]["account_id"] != _placed_b["assignments"][0]["account_id"])
+        _assigned_ids = [x["account_id"] for x in (_placed_a.get("assignments") or []) + (_placed_b.get("assignments") or [])]
+        check("Render resource scheduler distributes RUNNING accounts and does not dispatch saved STOPPED accounts",
+              len(_assigned_ids) == 2 and len(set(_assigned_ids)) == 2 and "scheduler-account-stopped" not in _assigned_ids)
         _db.conn.close()
         for _name, _old in (("WEB_SHARED_SECRET", _old_web), ("CREDENTIAL_KEY", _old_cred), ("MAX_ACCOUNTS_PER_WORKER", _old_mw)):
             if _old is None: os.environ.pop(_name, None)
