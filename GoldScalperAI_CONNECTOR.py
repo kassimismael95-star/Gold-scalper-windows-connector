@@ -20,7 +20,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.8.1"
+VERSION = "5.8.2"
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
@@ -226,7 +226,11 @@ class MT5Broker:
         # in portable mode. This prevents one customer's login/session from replacing another's.
         if self.path and os.environ.get("GS_MT5_PORTABLE") == "1":
             try:
-                self.terminal_process = subprocess.Popen([self.path, "/portable"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system() == "Windows" else 0
+                self.terminal_process = subprocess.Popen(
+                    [self.path, "/portable"], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, creationflags=flags,
+                )
                 time.sleep(float(os.environ.get("GS_MT5_START_DELAY", "4")))
             except Exception as e:
                 log.warning("could not prelaunch isolated MT5 terminal: %s", e)
@@ -576,6 +580,32 @@ def validate_account_identity(account, credentials, expected_mode):
         raise FatalMismatch("MT5 account identity/permissions do not match the assigned account (login/server/mode/connection/trading permission)")
     return True
 
+def _safe_diagnostic(value, limit=700):
+    """Return a bounded diagnostic with credentials and tokens redacted."""
+    msg = str(value or "Unknown error")
+    msg = re.sub(r"(?i)(password|token|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", msg)
+    for secret in list(Redactor.secrets):
+        if secret and len(secret) >= 4:
+            msg = msg.replace(secret, "[REDACTED]")
+    return msg[:limit]
+
+
+def _diagnostic_category(exc):
+    """Classify the concrete failing subsystem without hiding its original message."""
+    msg = _safe_diagnostic(exc).lower()
+    if isinstance(exc, FatalMismatch) or any(x in msg for x in ("identity", "trade permission", "demo/live", "account assignment")):
+        return "account_identity_or_permissions"
+    if any(x in msg for x in ("initialize failed", "terminal", "mt5", "no account info", "account_info", "terminal_info")):
+        return "mt5_terminal_or_login"
+    if any(x in msg for x in ("symbol_info", "symbol", "market watch")):
+        return "mt5_symbol_or_market_data"
+    if any(x in msg for x in ("timeout", "timed out", "connection", "network", "dns", "unreachable")):
+        return "network_or_broker_connection"
+    if any(x in msg for x in ("credential", "unauthorized", "forbidden", "401", "403", "password", "login")):
+        return "broker_authentication"
+    return "account_worker_runtime"
+
+
 class AccountRunner(threading.Thread):
     def __init__(self, conn, assignment):
         super().__init__(daemon=True, name="runner-" + assignment["account_id"][:6])
@@ -585,6 +615,8 @@ class AccountRunner(threading.Thread):
         self.pending_command_ids = set()
         self.pending_command_lock = threading.Lock()
         self.server_time_offset = None
+        self.issue = None
+        self.last_successful_connection_at = None
     def apply(self, a, server_time):
         self.a = a
         e = self.engine
@@ -614,6 +646,9 @@ class AccountRunner(threading.Thread):
                 broker.connect(creds["login"], creds["password"], creds["server"], self.a["mode"])
                 acct = broker.account()
                 validate_account_identity(acct, creds, self.a["mode"])
+                if isinstance(self.issue, dict) and self.issue.get("status") == "ACTIVE":
+                    self.issue.update(status="RESOLVED", resolved_at=time.time())
+                self.last_successful_connection_at = time.time()
                 cfg = (self.conn.engine_cfg or {}).get("supervisor")
                 eng = AccountEngine(broker, self.conn.store, self.a["account_id"], self.a["mode"], self.a.get("licence_key"), cfg, self.a.get("symbol_hint"))
                 eng.start()
@@ -625,12 +660,14 @@ class AccountRunner(threading.Thread):
                     time.sleep(POLL_DELAY)
             except FatalMismatch as e:
                 self.state = "blocked_account_mismatch"
-                log.error("%s", e)
+                self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
+                log.error("%s", _safe_diagnostic(e))
                 self.engine = None
                 self.stop_evt.wait(30)
             except Exception as e:
                 self.state = "reconnecting"
-                log.warning("runner error: %s", e)
+                self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
+                log.warning("runner error: %s", _safe_diagnostic(e))
                 if self.engine:
                     self.engine.acct = dict(self.engine.acct or {}, connected=False)
                 self.stop_evt.wait(min(60, backoff) + 0.5 * (hash(time.time()) % 3))
@@ -900,10 +937,22 @@ class Connector:
 
     def worker_info(self):
         active = self._active_account_count()
+        account_issues = []
+        try:
+            for aid in os.listdir(self._account_dirs()):
+                st = self._read_status(aid)
+                if not st:
+                    continue
+                issue = st.get("connector_issue")
+                if isinstance(issue, dict):
+                    account_issues.append(issue)
+        except Exception as exc:
+            log.warning("could not collect account diagnostics: %s", _safe_diagnostic(exc))
         report = resource_report(self.dir, active)
         report.update(dict(os=platform.platform(), python=sys.version.split()[0], hostname=socket.gethostname(),
                            mt5_terminals=find_terminals(), mt5_ready=bool(find_terminals()),
-                           active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION))
+                           active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION,
+                           account_issues=account_issues, connector_issue=self.store.kv_get("connector_issue")))
         return report
 
     @staticmethod
@@ -1064,6 +1113,10 @@ class Connector:
             try:
                 self.retry_command_results()
                 r = self._heartbeat()
+                saved_issue = self.store.kv_get("connector_issue")
+                if isinstance(saved_issue, dict) and saved_issue.get("status") == "ACTIVE":
+                    saved_issue.update(status="RESOLVED", resolved_at=time.time())
+                    self.store.kv_set("connector_issue", saved_issue)
                 backoff = 5
                 assigned = {str(a["account_id"]): a for a in (r.get("assignments") or [])}
                 for aid, a in assigned.items():
@@ -1078,11 +1131,18 @@ class Connector:
                     self._dispatch_command(c)
                 self.store.prune()
             except ApiError as e:
-                log.warning("backend rejected request: %s", e)
+                category = "backend_authentication" if e.status in (401, 403) else "backend_api"
+                self.store.kv_set("connector_issue", {"status": "ACTIVE", "category": category,
+                    "message": _safe_diagnostic("BOT API returned HTTP %s: %s" % (e.status, e)),
+                    "occurred_at": time.time()})
+                log.warning("backend rejected request: %s", _safe_diagnostic(e))
                 delay = 60 if e.status in (401, 403) else backoff
                 if e.status in (401, 403): log.error("worker credentials rejected; installation may need administrator recovery")
             except Exception as e:
-                log.warning("backend unreachable (%s); account workers continue locally under lease limits", e)
+                self.store.kv_set("connector_issue", {"status": "ACTIVE", "category": "render_connection",
+                    "message": _safe_diagnostic("Cannot reach BOT/Render heartbeat: %s" % e),
+                    "occurred_at": time.time()})
+                log.warning("backend unreachable (%s); account workers continue locally under lease limits", _safe_diagnostic(e))
                 backoff = min(60, backoff * 2); delay = backoff
             self.stop_evt.wait(delay)
         for aid in list(self.runners): self._stop_account(aid)
@@ -1156,6 +1216,7 @@ def account_worker_main(account_id, root_dir, account_dir, terminal=None):
                 snap = runner.engine.snapshot() if runner.engine else {"account_id": account_id, "mt5_connected": False,
                         "entry_block": runner.state, "connector_version": VERSION}
                 snap["account_id"] = account_id
+                snap["connector_issue"] = runner.issue
                 snap["connector_status_ts"] = time.time()
                 snap["worker_pid"] = os.getpid()
                 tmp = status_path + ".tmp"
