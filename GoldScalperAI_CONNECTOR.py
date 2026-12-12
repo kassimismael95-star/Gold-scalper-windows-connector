@@ -935,6 +935,45 @@ class Connector:
             except Exception: pass
         return len(active_ids)
 
+    def _collect_connector_logs(self, max_lines=160, max_chars=24000):
+        """Collect a bounded, redacted tail of coordinator and account-worker logs.
+
+        The BOT stores this inside workers.info on the next successful heartbeat.
+        It is intentionally a tail, not an unrestricted remote file browser.
+        """
+        candidates = []
+        central = os.path.join(self.dir, "connector.log")
+        if os.path.isfile(central):
+            candidates.append((os.path.getmtime(central), "connector", central))
+        try:
+            for aid in os.listdir(self._account_dirs()):
+                path = os.path.join(self._account_dir(aid), "connector.log")
+                if os.path.isfile(path):
+                    candidates.append((os.path.getmtime(path), "account:" + str(aid)[:48], path))
+        except Exception as exc:
+            log.warning("could not enumerate account log files: %s", _safe_diagnostic(exc))
+        # Newest files first; include the central connector log and recent account logs.
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        entries, used = [], 0
+        for _mtime, source, path in candidates[:8]:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                    tail = stream.readlines()[-max_lines:]
+                for raw in tail:
+                    line = _safe_diagnostic(raw.rstrip("\r\n"), limit=1000)
+                    if not line:
+                        continue
+                    rendered = "[%s] %s" % (source, line)
+                    cost = len(rendered)
+                    if used + cost > max_chars:
+                        continue
+                    entries.append(rendered)
+                    used += cost
+            except Exception as exc:
+                entries.append("[%s] log read failed: %s" % (source, _safe_diagnostic(exc, limit=300)))
+        # Preserve chronological order for easier diagnosis.
+        return entries[-max_lines:]
+
     def worker_info(self):
         active = self._active_account_count()
         account_issues = []
@@ -952,7 +991,9 @@ class Connector:
         report.update(dict(os=platform.platform(), python=sys.version.split()[0], hostname=socket.gethostname(),
                            mt5_terminals=find_terminals(), mt5_ready=bool(find_terminals()),
                            active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION,
-                           account_issues=account_issues, connector_issue=self.store.kv_get("connector_issue")))
+                           account_issues=account_issues, connector_issue=self.store.kv_get("connector_issue"),
+                           connector_logs=self._collect_connector_logs(),
+                           connector_logs_generated_at=time.time()))
         return report
 
     @staticmethod
