@@ -20,7 +20,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.8.2"
+VERSION = "5.9.0"
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
@@ -63,6 +63,42 @@ class Redactor(logging.Filter):
         record.msg, record.args = msg, ()
         return True
 
+class DurableLogHandler(logging.Handler):
+    """Persist every connector log record locally until the BOT acknowledges it."""
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with sqlite3.connect(self.path, timeout=30) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE IF NOT EXISTS pending_logs(log_id TEXT PRIMARY KEY, ts REAL NOT NULL, source TEXT NOT NULL, line TEXT NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS ix_pending_logs_ts ON pending_logs(ts)")
+
+    def emit(self, record):
+        try:
+            raw_line = self.format(record).encode("utf-8")[:12000]
+            line = raw_line.decode("utf-8", "replace")
+            source = (str(record.name or "connector") + ":" + str(record.processName or "process") + ":" + str(record.process))[:80]
+            with sqlite3.connect(self.path, timeout=10) as db:
+                db.execute("INSERT INTO pending_logs(log_id,ts,source,line) VALUES(?,?,?,?)",
+                           (uuid.uuid4().hex, float(record.created), source, line))
+        except Exception:
+            # Logging must never crash or block trading/connector supervision.
+            self.handleError(record)
+
+    def pending(self, limit=150):
+        with sqlite3.connect(self.path, timeout=10) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute(
+                "SELECT log_id,ts,source,line FROM pending_logs ORDER BY ts,log_id LIMIT ?", (int(limit),))]
+
+    def acknowledge(self, ids):
+        if not ids:
+            return
+        with sqlite3.connect(self.path, timeout=10) as db:
+            db.executemany("DELETE FROM pending_logs WHERE log_id=?", [(str(x),) for x in ids])
+
+
 def setup_logging():
     log = logging.getLogger("gs")
     if log.handlers:
@@ -70,7 +106,9 @@ def setup_logging():
     log.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     from logging.handlers import RotatingFileHandler
-    handlers = [RotatingFileHandler(os.path.join(data_dir(), "connector.log"), maxBytes=5_000_000, backupCount=5)]
+    root_log_dir = os.environ.get("GS_ROOT_DATA_DIR") or data_dir()
+    handlers = [RotatingFileHandler(os.path.join(data_dir(), "connector.log"), maxBytes=5_000_000, backupCount=5),
+                DurableLogHandler(os.path.join(root_log_dir, "connector_log_queue.db"))]
     if os.environ.get("GS_BACKGROUND", "0") != "1":
         handlers.append(logging.StreamHandler())
     for h in handlers:
@@ -549,7 +587,8 @@ class BackendClient:
         h = {"Content-Type": "application/json", "User-Agent": "GoldScalperConnector/" + VERSION}
         if self.token:
             h["Authorization"] = "Bearer " + self.token
-        r = self.s.request(method, self.url + path, json=body, headers=h, timeout=timeout)
+        raw = None if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        r = self.s.request(method, self.url + path, data=raw, headers=h, timeout=timeout)
         try:
             data = r.json()
         except ValueError:
@@ -737,6 +776,13 @@ class Connector:
             self.cfg = {}
         self.secrets = SecretStore(os.path.join(self.dir, "secrets.bin"))
         self.store = StateStore(os.path.join(self.dir, "state.db"))
+        self.log_queue = next((h for h in logging.getLogger("gs").handlers if isinstance(h, DurableLogHandler)), None)
+        if self.log_queue is None:
+            root_log_dir = os.environ.get("GS_ROOT_DATA_DIR") or self.dir
+            self.log_queue = DurableLogHandler(os.path.join(root_log_dir, "connector_log_queue.db"))
+            self.log_queue.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            self.log_queue.addFilter(Redactor())
+            logging.getLogger("gs").addHandler(self.log_queue)
         self.client, self.runner, self.engine_cfg = None, None, None
         self.runners = {}
         self.server_time, self.missing, self.stop_evt = None, 0, threading.Event()
@@ -837,6 +883,27 @@ class Connector:
         except Exception as e:
             log.error("cannot create isolated MT5 terminal for %s: %s", account_id, e)
             raise RuntimeError("account-isolated MT5 terminal could not be prepared; refusing shared-terminal login")
+    def _ship_connector_logs(self, batch_size=50):
+        """At-least-once delivery with idempotent server IDs and durable local ack."""
+        if not self.log_queue or not self.client:
+            return 0
+        sent = 0
+        while sent < 600:
+            batch = self.log_queue.pending(min(batch_size, 600 - sent))
+            if not batch:
+                break
+            response = self.client.call("POST", "/api/v1/workers/logs", {"logs": batch}, timeout=30)
+            acknowledged = response.get("acknowledged_ids", []) if isinstance(response, dict) else []
+            allowed = {row["log_id"] for row in batch}
+            acknowledged = [str(x) for x in acknowledged if str(x) in allowed]
+            if not acknowledged:
+                break
+            self.log_queue.acknowledge(acknowledged)
+            sent += len(acknowledged)
+            if len(acknowledged) < len(batch):
+                break
+        return sent
+
     def _heartbeat(self):
         # Child account workers each run in a separate OS process because the MT5
         # package has process-global terminal state. Never renew a lease from a dead,
@@ -888,6 +955,10 @@ class Connector:
         if not isinstance(r, dict) or "server_time" not in r:
             raise RuntimeError("Render heartbeat returned an invalid response")
         self.server_time = r["server_time"]
+        try:
+            self._ship_connector_logs()
+        except Exception as exc:
+            log.warning("connector log upload deferred; local durable queue retained: %s", _safe_diagnostic(exc))
         if account_ids:
             try: self.store.kv_set("heartbeat_event_cursor", (event_cursor + min(5, len(account_ids))) % len(account_ids))
             except Exception: pass
@@ -1534,21 +1605,24 @@ def desktop_app():
     c = Connector()
     if not _first_run_enrollment_dialog(c):
         return 2
+    # Start the actual connector/heartbeat engine before loading optional tray UI.
+    # A missing pystray/Pillow package must never leave a registered computer idle.
+    runner = threading.Thread(target=c.run, name="GoldScalperAI-Core", daemon=False)
+    runner.start()
+
     try:
         tray = ensure_package("pystray", "pystray")
         pil_image = ensure_package("PIL.Image", "Pillow")
         pil_draw = ensure_package("PIL.ImageDraw", "Pillow")
     except Exception as exc:
-        log.exception("Notification-area interface could not start: %s", exc)
+        log.exception("Notification-area interface unavailable; connector core will continue headlessly: %s", exc)
+        log.warning("Connector heartbeat and account workers are running without a notification-area icon. "
+                    "Install pystray and Pillow, then restart to restore the tray menu.")
         try:
-            import tkinter as tk
-            from tkinter import messagebox
-            root = tk.Tk(); root.withdraw()
-            messagebox.showerror("Gold Scalper AI Connector", "The notification-area interface could not start. The connector has NOT been started.\n\n%s" % exc)
-            root.destroy()
-        except Exception:
-            pass
-        return 2
+            runner.join()
+        finally:
+            c.stop_evt.set()
+        return 0
 
     icon_path = os.path.join(_BUNDLE_ROOT, "GoldScalperAI.ico")
     try:
@@ -1571,9 +1645,6 @@ def desktop_app():
         draw = pil_draw.Draw(image)
         draw.ellipse((5, 5, 59, 59), outline=(220, 174, 63, 255), width=4)
         draw.text((21, 20), "G", fill=(255, 224, 154, 255))
-
-    runner = threading.Thread(target=c.run, name="GoldScalperAI-Core", daemon=True)
-    runner.start()
 
     def notify(icon, title, message):
         try: icon.notify(message, title)
@@ -1640,6 +1711,14 @@ def selftest():
     def check(name, cond):
         print(("PASS " if cond else "FAIL ") + name)
         if not cond: fails.append(name)
+    with tempfile.TemporaryDirectory() as _log_tmp:
+        _durable = DurableLogHandler(os.path.join(_log_tmp, "queue.db"))
+        _durable.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        _record = logging.LogRecord("selftest", logging.INFO, __file__, 1, "durable test record", (), None)
+        _durable.emit(_record)
+        _pending_logs = _durable.pending(10)
+        _durable.acknowledge([x["log_id"] for x in _pending_logs])
+        check("connector log queue persists and deletes only acknowledged events", len(_pending_logs) == 1 and _pending_logs[0]["line"] == "INFO durable test record" and _durable.pending(10) == [])
     check("confidence-aware equity tiers", original_equity_tier(3.99, 7) == (0.01, 2) and original_equity_tier(4, 6) == (0.01, 3) and original_equity_tier(249.99, 6) == (0.06, 12) and original_equity_tier(250, 6) == (0.10, 14))
     _identity_creds = {"login": "123456", "server": "Broker-Live"}
     _identity_good = {"login": "123456", "server": "broker-live", "mode": "live", "connected": True, "trade_allowed": True}
