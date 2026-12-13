@@ -7,11 +7,17 @@ Talks to the BOT (Render) over outbound HTTPS and loads the BOT-owned trading en
 from GoldScalperAI_BOT.py. Owns only MT5 adapter, local persistence/secret store, heartbeat,
 lease, command transport, broker execution and broker-result verification. It contains no strategy policy.
 
-ZERO-TOUCH USE (Windows, Python 3.9+ installed once):
-  1. Run: python connector.py
-  2. The connector registers directly with the configured BOT Render URL; no enrollment key is required.
-  It then installs its own Python packages, finds (or installs the official) MetaTrader 5, registers with Render,
-  registers its branded notification-area app to start at logon, and waits for commands from the web. The app normally runs without an open window.
+WINDOWS USE (64-bit Windows, Python 3.9+ installed once):
+  1. Install/run the connector release. If the paired BOT engine is not bundled locally,
+     the connector downloads the pinned compatible GoldScalperAI_BOT.py from the separate
+     BOT GitHub repository and verifies its version, protocol and SHA-256 before import.
+  2. Run: python GoldScalperAI_CONNECTOR.py
+  3. The dashboard reports Render registration/heartbeat, MT5 terminal, account workers and diagnostics.
+     Use Run in background to hide the dashboard while the bridge keeps running; reopen it
+     from the Gold Scalper AI notification-area icon.
+  The connector installs missing Python packages, finds or installs official MT5, registers this PC
+  directly with the BOT Render API (no enrollment key), and registers itself to start at Windows logon.
+  Broker account credentials are retrieved securely from the BOT when the WEB account is assigned.
 Other commands: status | install-startup | uninstall-startup | selftest
 
 One connector installation supervises isolated account workers. Render schedules accounts across all registered computers using reported RAM, disk and CPU headroom. Each account worker has its own MT5 terminal copy, engine instance and SQLite state database.
@@ -20,7 +26,14 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.9.0"
+VERSION = "5.8.8"
+BOT_ENGINE_REQUIRED_VERSION = "5.8.4"
+BOT_ENGINE_REQUIRED_SHA256 = "1b70eeb26505a19c2eb921f23c0699aa9c1e3337ba2dfe04a882cff1947324a3"
+BOT_ENGINE_PROTOCOL_REQUIRED = 1
+BOT_ENGINE_SOURCE_URL = os.environ.get(
+    "GS_BOT_ENGINE_URL",
+    "https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/main/GoldScalperAI_BOT.py",
+).strip()
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = True
@@ -30,7 +43,9 @@ MT5_SETUP_URL = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/
 # SECTION 2 - utilities, logging with redaction, DPAPI secret store, state store
 # =============================================================================
 def data_dir():
-    base = os.environ.get("GS_DATA_DIR") or os.path.join(os.environ.get("PROGRAMDATA", os.path.expanduser("~")), "GoldScalperAI")
+    base = os.environ.get("GS_DATA_DIR") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.environ.get("PROGRAMDATA") or os.path.expanduser("~"),
+        "GoldScalperAI")
     os.makedirs(base, exist_ok=True)
     return base
 
@@ -63,40 +78,31 @@ class Redactor(logging.Filter):
         record.msg, record.args = msg, ()
         return True
 
-class DurableLogHandler(logging.Handler):
-    """Persist every connector log record locally until the BOT acknowledges it."""
-    def __init__(self, path):
-        super().__init__()
-        self.path = path
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with sqlite3.connect(self.path, timeout=30) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("CREATE TABLE IF NOT EXISTS pending_logs(log_id TEXT PRIMARY KEY, ts REAL NOT NULL, source TEXT NOT NULL, line TEXT NOT NULL)")
-            db.execute("CREATE INDEX IF NOT EXISTS ix_pending_logs_ts ON pending_logs(ts)")
 
-    def emit(self, record):
+def _safe_diagnostic(value, limit=700):
+    """Return a bounded diagnostic with credentials and tokens redacted."""
+    msg = str(value or "Unknown error")
+    msg = re.sub(r"(?i)(password|token|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", msg)
+    for secret in list(Redactor.secrets):
+        if secret and len(secret) >= 4:
+            msg = msg.replace(secret, "[REDACTED]")
+    return msg[:limit]
+
+
+def _startup_error_dialog(message):
+    """Show a bounded startup error on Windows; remain useful in headless diagnostics."""
+    rendered = _safe_diagnostic(message, 2400)
+    if os.name == "nt":
         try:
-            raw_line = self.format(record).encode("utf-8")[:12000]
-            line = raw_line.decode("utf-8", "replace")
-            source = (str(record.name or "connector") + ":" + str(record.processName or "process") + ":" + str(record.process))[:80]
-            with sqlite3.connect(self.path, timeout=10) as db:
-                db.execute("INSERT INTO pending_logs(log_id,ts,source,line) VALUES(?,?,?,?)",
-                           (uuid.uuid4().hex, float(record.created), source, line))
-        except Exception:
-            # Logging must never crash or block trading/connector supervision.
-            self.handleError(record)
-
-    def pending(self, limit=150):
-        with sqlite3.connect(self.path, timeout=10) as db:
-            db.row_factory = sqlite3.Row
-            return [dict(r) for r in db.execute(
-                "SELECT log_id,ts,source,line FROM pending_logs ORDER BY ts,log_id LIMIT ?", (int(limit),))]
-
-    def acknowledge(self, ids):
-        if not ids:
+            ctypes.windll.user32.MessageBoxW(None, rendered, "Gold Scalper AI", 0x10)
             return
-        with sqlite3.connect(self.path, timeout=10) as db:
-            db.executemany("DELETE FROM pending_logs WHERE log_id=?", [(str(x),) for x in ids])
+        except Exception:
+            pass
+    try:
+        sys.stderr.write("Gold Scalper AI startup error: %s\n" % rendered)
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def setup_logging():
@@ -105,10 +111,9 @@ def setup_logging():
         return log
     log.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    from logging.handlers import RotatingFileHandler
-    root_log_dir = os.environ.get("GS_ROOT_DATA_DIR") or data_dir()
-    handlers = [RotatingFileHandler(os.path.join(data_dir(), "connector.log"), maxBytes=5_000_000, backupCount=5),
-                DurableLogHandler(os.path.join(root_log_dir, "connector_log_queue.db"))]
+    # Append-only log file: do not rotate away records before the durable upload
+    # scanner can spool and receive acknowledgement from the BOT.
+    handlers = [logging.FileHandler(os.path.join(data_dir(), "connector.log"), mode="a", encoding="utf-8")]
     if os.environ.get("GS_BACKGROUND", "0") != "1":
         handlers.append(logging.StreamHandler())
     for h in handlers:
@@ -169,6 +174,9 @@ class StateStore:
           CREATE TABLE IF NOT EXISTS outbox(event_id TEXT PRIMARY KEY, data TEXT NOT NULL, sent INTEGER DEFAULT 0, ts REAL);
           CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
           CREATE TABLE IF NOT EXISTS intents(id TEXT PRIMARY KEY, data TEXT NOT NULL, ts REAL, status TEXT);
+          CREATE TABLE IF NOT EXISTS log_offsets(path TEXT PRIMARY KEY, inode TEXT NOT NULL, offset INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS log_outbox(event_id TEXT PRIMARY KEY, source TEXT NOT NULL, seq TEXT NOT NULL,
+            content TEXT NOT NULL, ts REAL NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
         """)
         self.c.commit()
     def _x(self, sql, p=()):
@@ -273,9 +281,16 @@ class MT5Broker:
             except Exception as e:
                 log.warning("could not prelaunch isolated MT5 terminal: %s", e)
         kw = dict(login=int(login), password=password, server=server, timeout=60000)
+        # MetaQuotes documents terminal EXE path as the first positional argument.
+        # Pass portable=True for the per-account terminal copy so each account keeps
+        # its own terminal data/session instead of sharing another account's profile.
         if self.path:
-            kw["path"] = self.path
-        if not self.mt5.initialize(**kw):
+            initialized = self.mt5.initialize(
+                self.path, login=int(login), password=password, server=server,
+                timeout=60000, portable=(os.environ.get("GS_MT5_PORTABLE") == "1"))
+        else:
+            initialized = self.mt5.initialize(**kw)
+        if not initialized:
             raise ConnectionError("mt5.initialize failed: %s" % (self.mt5.last_error(),))
         self.assert_assigned_identity()
     def assert_assigned_identity(self):
@@ -491,21 +506,100 @@ class SimBroker:
 import importlib.util as _importlib_util
 _BUNDLE_ROOT = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
-# Accept both project naming conventions. The BOT source remains the sole owner
-# of strategy and position-management policy; this file only loads that engine.
+# The BOT and CONNECTOR live in separate GitHub repositories. The Windows connector
+# therefore uses a local compatible engine if bundled, otherwise downloads the exact
+# compatible BOT release from the BOT repository's raw source. A stale/incompatible
+# main-branch file is rejected before it can be imported.
+def _read_engine_metadata(source):
+    import ast as _ast
+    tree = _ast.parse(source, filename="GoldScalperAI_BOT.py")
+    values = {}
+    for node in tree.body:
+        if isinstance(node, (_ast.Assign, _ast.AnnAssign)):
+            targets = node.targets if isinstance(node, _ast.Assign) else [node.target]
+            value_node = node.value
+            for target in targets:
+                if isinstance(target, _ast.Name) and target.id in ("VERSION", "CONNECTOR_ENGINE_PROTOCOL"):
+                    try:
+                        values[target.id] = _ast.literal_eval(value_node)
+                    except Exception:
+                        pass
+    return values
+
+def _valid_engine_source(source, origin):
+    try:
+        metadata = _read_engine_metadata(source)
+        compile(source, origin, "exec")
+    except Exception as exc:
+        raise RuntimeError("BOT engine source is invalid (%s): %s" % (origin, exc))
+    if str(metadata.get("VERSION")) != BOT_ENGINE_REQUIRED_VERSION:
+        raise RuntimeError("BOT engine version mismatch at %s: need %s, found %s" %
+                           (origin, BOT_ENGINE_REQUIRED_VERSION, metadata.get("VERSION", "unknown")))
+    if metadata.get("CONNECTOR_ENGINE_PROTOCOL") != BOT_ENGINE_PROTOCOL_REQUIRED:
+        raise RuntimeError("BOT engine connector protocol mismatch at %s" % origin)
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    digest = hashlib.sha256(normalized).hexdigest()
+    if digest != BOT_ENGINE_REQUIRED_SHA256:
+        raise RuntimeError("BOT engine integrity hash mismatch at %s: expected the paired 5.8.4 release" % origin)
+    return True
+
+def _download_compatible_engine():
+    import urllib.request as _urlrequest
+    if not BOT_ENGINE_SOURCE_URL.startswith("https://"):
+        raise RuntimeError("BOT engine source URL must use HTTPS")
+    request = _urlrequest.Request(BOT_ENGINE_SOURCE_URL, headers={
+        "User-Agent": "GoldScalperAI-Connector/" + VERSION,
+        "Accept": "text/plain, application/octet-stream",
+    })
+    with _urlrequest.urlopen(request, timeout=30) as response:
+        raw = response.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise RuntimeError("BOT engine source exceeds the 8 MB safety limit")
+    source = raw.decode("utf-8-sig")
+    _valid_engine_source(source, BOT_ENGINE_SOURCE_URL)
+    destination = os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py")
+    atomic_write(destination, source.encode("utf-8"))
+    log.info("downloaded compatible BOT engine %s from its separate GitHub repository", BOT_ENGINE_REQUIRED_VERSION)
+    return destination
+
 _engine_override = os.environ.get("GS_BOT_ENGINE_PATH", "").strip()
 _engine_candidates = ([os.path.abspath(os.path.expandvars(os.path.expanduser(_engine_override)))]
                       if _engine_override else [])
 _engine_candidates += [
+    # Persistent verified cache is essential for offline Windows restarts. The
+    # connector must not require GitHub merely to import after a reboot.
+    os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"),
     os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
     os.path.join(_BUNDLE_ROOT, "bot.py"),
 ]
-_BOT_ENGINE_PATH = next((p for p in _engine_candidates if p and os.path.isfile(p)), None)
+_BOT_ENGINE_PATH = None
+_engine_errors = []
+for _candidate in _engine_candidates:
+    if not _candidate or not os.path.isfile(_candidate):
+        continue
+    try:
+        with open(_candidate, "r", encoding="utf-8-sig") as _f:
+            _candidate_source = _f.read(8 * 1024 * 1024 + 1)
+        if len(_candidate_source.encode("utf-8")) > 8 * 1024 * 1024:
+            raise RuntimeError("source exceeds 8 MB")
+        _valid_engine_source(_candidate_source, _candidate)
+        _BOT_ENGINE_PATH = _candidate
+        break
+    except Exception as _exc:
+        _engine_errors.append("%s: %s" % (_candidate, _safe_diagnostic(_exc, 300)))
+if not _BOT_ENGINE_PATH and not _engine_override:
+    try:
+        _BOT_ENGINE_PATH = _download_compatible_engine()
+    except Exception as _exc:
+        _engine_errors.append("GitHub engine download: %s" % _safe_diagnostic(_exc, 500))
 if not _BOT_ENGINE_PATH:
-    raise RuntimeError(
-        "BOT engine not found. Place GoldScalperAI_BOT.py or bot.py beside connector.py, "
-        "or set GS_BOT_ENGINE_PATH to the full engine-file path. Checked: %s" % _engine_candidates
-    )
+    _message = ("A compatible BOT engine was not found. BOT and CONNECTOR are separate projects; "
+                "the connector tried the local engine and the BOT GitHub repository. "
+                "The BOT repository must contain GoldScalperAI_BOT.py version %s with connector "
+                "protocol %s. Details: %s" %
+                (BOT_ENGINE_REQUIRED_VERSION, BOT_ENGINE_PROTOCOL_REQUIRED, " | ".join(_engine_errors)))
+    _startup_error_dialog(_message)
+    raise RuntimeError(_message)
 _spec = _importlib_util.spec_from_file_location("gold_scalper_bot_engine", _BOT_ENGINE_PATH)
 if _spec is None or _spec.loader is None:
     raise RuntimeError("BOT engine file cannot be loaded: %s" % _BOT_ENGINE_PATH)
@@ -513,8 +607,9 @@ _bot_engine = _importlib_util.module_from_spec(_spec)
 sys.modules[_spec.name] = _bot_engine
 try:
     _spec.loader.exec_module(_bot_engine)
-except Exception:
+except Exception as _engine_exc:
     sys.modules.pop(_spec.name, None)
+    _startup_error_dialog("The local Gold Scalper AI BOT engine could not be loaded:\n\n%s" % str(_engine_exc)[:1000])
     raise
 _required_engine_api = (
     "AccountEngine", "Supervisor", "original_equity_tier", "original_raw_score",
@@ -571,6 +666,10 @@ floor_step = _bot_engine.floor_step
 round_tick = _bot_engine.round_tick
 NeedsOriginalSource = _bot_engine.NeedsOriginalSource
 UnknownOutcome = _bot_engine.UnknownOutcome
+# Explicit bridge bindings: never rely on names leaking from the dynamically loaded BOT module.
+MAGIC = int(_bot_engine.MAGIC)
+POLL_DELAY = float(_bot_engine.POLL_DELAY)
+HEARTBEAT_SECONDS = max(1.0, min(60.0, float(_bot_engine.HEARTBEAT_SECONDS)))
 
 class ApiError(Exception):
     def __init__(self, status, body):
@@ -587,8 +686,7 @@ class BackendClient:
         h = {"Content-Type": "application/json", "User-Agent": "GoldScalperConnector/" + VERSION}
         if self.token:
             h["Authorization"] = "Bearer " + self.token
-        raw = None if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-        r = self.s.request(method, self.url + path, data=raw, headers=h, timeout=timeout)
+        r = self.s.request(method, self.url + path, json=body, headers=h, timeout=timeout)
         try:
             data = r.json()
         except ValueError:
@@ -596,6 +694,19 @@ class BackendClient:
         if r.status_code >= 400:
             raise ApiError(r.status_code, data)
         return data
+
+def validate_backend_contract(config):
+    if not isinstance(config, dict):
+        raise RuntimeError("BOT engine config response is not a JSON object")
+    actual_version = str(config.get("bot_version", ""))
+    actual_protocol = config.get("connector_engine_protocol")
+    if actual_version != BOT_ENGINE_REQUIRED_VERSION:
+        raise RuntimeError("BOT Render version mismatch: connector requires BOT %s, Render reports %s" %
+                           (BOT_ENGINE_REQUIRED_VERSION, actual_version or "unknown"))
+    if actual_protocol != BOT_ENGINE_PROTOCOL_REQUIRED:
+        raise RuntimeError("BOT Render connector protocol mismatch: expected %s, received %s" %
+                           (BOT_ENGINE_PROTOCOL_REQUIRED, actual_protocol))
+    return True
 
 def make_broker():
     if platform.system() != "Windows":
@@ -614,20 +725,9 @@ def validate_account_identity(account, credentials, expected_mode):
     server_ok = str(account.get("server", "")).strip().casefold() == str(credentials.get("server", "")).strip().casefold()
     mode_ok = str(account.get("mode", "")).strip().lower() == expected_mode
     connected_ok = bool(account.get("connected"))
-    trading_ok = bool(account.get("trade_allowed"))
-    if not login_ok or not server_ok or not mode_ok or not connected_ok or not trading_ok:
-        raise FatalMismatch("MT5 account identity/permissions do not match the assigned account (login/server/mode/connection/trading permission)")
+    if not login_ok or not server_ok or not mode_ok or not connected_ok:
+        raise FatalMismatch("MT5 account identity does not match the assigned account (login/server/mode/connection)")
     return True
-
-def _safe_diagnostic(value, limit=700):
-    """Return a bounded diagnostic with credentials and tokens redacted."""
-    msg = str(value or "Unknown error")
-    msg = re.sub(r"(?i)(password|token|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", msg)
-    for secret in list(Redactor.secrets):
-        if secret and len(secret) >= 4:
-            msg = msg.replace(secret, "[REDACTED]")
-    return msg[:limit]
-
 
 def _diagnostic_category(exc):
     """Classify the concrete failing subsystem without hiding its original message."""
@@ -708,7 +808,9 @@ class AccountRunner(threading.Thread):
                 self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
                 log.warning("runner error: %s", _safe_diagnostic(e))
                 if self.engine:
-                    self.engine.acct = dict(self.engine.acct or {}, connected=False)
+                    try: self.engine.acct = dict(self.engine.acct or {}, connected=False)
+                    except Exception: pass
+                self.engine = None
                 self.stop_evt.wait(min(60, backoff) + 0.5 * (hash(time.time()) % 3))
                 backoff = min(60, backoff * 2)
             finally:
@@ -776,17 +878,23 @@ class Connector:
             self.cfg = {}
         self.secrets = SecretStore(os.path.join(self.dir, "secrets.bin"))
         self.store = StateStore(os.path.join(self.dir, "state.db"))
-        self.log_queue = next((h for h in logging.getLogger("gs").handlers if isinstance(h, DurableLogHandler)), None)
-        if self.log_queue is None:
-            root_log_dir = os.environ.get("GS_ROOT_DATA_DIR") or self.dir
-            self.log_queue = DurableLogHandler(os.path.join(root_log_dir, "connector_log_queue.db"))
-            self.log_queue.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-            self.log_queue.addFilter(Redactor())
-            logging.getLogger("gs").addHandler(self.log_queue)
         self.client, self.runner, self.engine_cfg = None, None, None
         self.runners = {}
         self.server_time, self.missing, self.stop_evt = None, 0, threading.Event()
         self.handled = set(self.store.kv_get("handled_commands", []))
+        self.runtime_lock = threading.RLock()
+        self.runtime = {"stage": "created", "stage_detail": "Connector process created", "last_heartbeat": None,
+                        "last_error": None, "last_heartbeat_latency_ms": None,
+                        "mt5_terminal_count": 0, "mt5_api_ready": None,
+                        "assigned_accounts": 0, "queued_accounts": None, "scheduler": None}
+        self.runner_started_at = {}
+    def set_runtime(self, **values):
+        with self.runtime_lock:
+            self.runtime.update(values)
+            self.runtime["updated_at"] = time.time()
+    def runtime_snapshot(self):
+        with self.runtime_lock:
+            return dict(self.runtime)
     def enroll(self, url):
         """Idempotent worker enrollment; retries reuse the same installation identity/token."""
         saved = self.secrets.load() or {}
@@ -873,7 +981,7 @@ class Connector:
         srcdir = os.path.dirname(base)
         try:
             def ignore(directory, names):
-                skip = {"logs", "bases", "tester", "profiles", "cache"}
+                skip = {"logs", "bases", "tester", "profiles", "cache", "config"}
                 return [n for n in names if n.lower() in {x.lower() for x in skip}]
             shutil.copytree(srcdir, slot, dirs_exist_ok=True, ignore=ignore)
             if not os.path.isfile(target):
@@ -883,27 +991,6 @@ class Connector:
         except Exception as e:
             log.error("cannot create isolated MT5 terminal for %s: %s", account_id, e)
             raise RuntimeError("account-isolated MT5 terminal could not be prepared; refusing shared-terminal login")
-    def _ship_connector_logs(self, batch_size=50):
-        """At-least-once delivery with idempotent server IDs and durable local ack."""
-        if not self.log_queue or not self.client:
-            return 0
-        sent = 0
-        while sent < 600:
-            batch = self.log_queue.pending(min(batch_size, 600 - sent))
-            if not batch:
-                break
-            response = self.client.call("POST", "/api/v1/workers/logs", {"logs": batch}, timeout=30)
-            acknowledged = response.get("acknowledged_ids", []) if isinstance(response, dict) else []
-            allowed = {row["log_id"] for row in batch}
-            acknowledged = [str(x) for x in acknowledged if str(x) in allowed]
-            if not acknowledged:
-                break
-            self.log_queue.acknowledge(acknowledged)
-            sent += len(acknowledged)
-            if len(acknowledged) < len(batch):
-                break
-        return sent
-
     def _heartbeat(self):
         # Child account workers each run in a separate OS process because the MT5
         # package has process-global terminal state. Never renew a lease from a dead,
@@ -950,15 +1037,21 @@ class Connector:
                     log.warning("could not collect events for account %s: %s", aid, e)
 
         wi = self.worker_info()
+        # Persist every newly observed local line to the durable spool before network I/O;
+        # if Render is unreachable, the queued records survive and are retried later.
+        try: self._replicate_connector_logs()
+        except Exception as exc: log.warning("log spooling deferred: %s", _safe_diagnostic(exc))
+        heartbeat_started = time.monotonic()
         r = self.client.call("POST", "/api/v1/workers/heartbeat", dict(version=VERSION, holding=holding, accounts=accounts,
                         events=events, worker_info=wi, draining=wi.get("draining", False)), timeout=30)
+        heartbeat_latency_ms = round((time.monotonic() - heartbeat_started) * 1000.0, 1)
         if not isinstance(r, dict) or "server_time" not in r:
-            raise RuntimeError("Render heartbeat returned an invalid response")
+            raise RuntimeError("BOT heartbeat endpoint returned an invalid acknowledgement")
         self.server_time = r["server_time"]
-        try:
-            self._ship_connector_logs()
-        except Exception as exc:
-            log.warning("connector log upload deferred; local durable queue retained: %s", _safe_diagnostic(exc))
+        self.set_runtime(last_heartbeat=time.time(), last_heartbeat_latency_ms=heartbeat_latency_ms,
+                         stage="online", stage_detail="BOT/Render acknowledged this computer's heartbeat",
+                         last_error=None, queued_accounts=r.get("queued_accounts"), scheduler=r.get("scheduler"),
+                         assigned_accounts=len(r.get("assignments") or []))
         if account_ids:
             try: self.store.kv_set("heartbeat_event_cursor", (event_cursor + min(5, len(account_ids))) % len(account_ids))
             except Exception: pass
@@ -972,7 +1065,9 @@ class Connector:
             except Exception as e:
                 log.warning("could not acknowledge delivered events for account %s: %s", aid, e)
         if self.engine_cfg is None or r.get("config_hash") != (self.engine_cfg or {}).get("hash"):
-            self.engine_cfg = self.client.call("GET", "/api/v1/engine/config")
+            refreshed_config = self.client.call("GET", "/api/v1/engine/config")
+            validate_backend_contract(refreshed_config)
+            self.engine_cfg = refreshed_config
         return r
     def auto_enroll(self):
         requested_capacity = max(1, int(resource_report(self.dir, len(self.runners)).get("effective_capacity", 1)))
@@ -982,6 +1077,9 @@ class Connector:
         if self.cfg.get("url") and has_token and has_worker_id:
             # Capacity is refreshed on every heartbeat from measured resources. Do not
             # re-enroll/rotate the token just because this computer gained RAM or disk.
+            if platform.system() == "Windows":
+                try: startup(True)
+                except Exception as exc: log.warning("could not repair Windows startup registration: %s", exc)
             return
         else:
             url = (os.environ.get("GS_BOT_URL") or BOT_URL or "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")
@@ -995,23 +1093,81 @@ class Connector:
                 log.warning("could not register startup task: %s", e)
 
     def _active_account_count(self):
-        active_ids = set(aid for aid, proc in self.runners.items() if proc.poll() is None)
-        for name in os.listdir(self._account_dirs()):
-            status = self._read_status(name)
-            if not status: continue
+        active_ids = set()
+        now_local = time.time()
+        try:
+            names = set(os.listdir(self._account_dirs()))
+        except Exception:
+            names = set()
+        names.update(self.runners)
+        for aid in names:
+            st = self._read_status(aid) or {}
+            proc = self.runners.get(aid)
+            alive = (proc.poll() is None) if proc is not None else process_is_running(st.get("worker_pid"))
             try:
-                fresh = time.time() - float(status.get("connector_status_ts", 0)) <= 15
-                alive = process_is_running(status.get("worker_pid"))
-                if fresh and alive: active_ids.add(name)
-            except Exception: pass
+                fresh = (alive and int(st.get("worker_pid", 0)) > 0
+                         and 0 <= now_local - float(st.get("connector_status_ts", 0)) <= 15)
+            except (TypeError, ValueError):
+                fresh = False
+            if fresh:
+                active_ids.add(aid)
         return len(active_ids)
 
-    def _collect_connector_logs(self, max_lines=160, max_chars=24000):
-        """Collect a bounded, redacted tail of coordinator and account-worker logs.
-
-        The BOT stores this inside workers.info on the next successful heartbeat.
-        It is intentionally a tail, not an unrestricted remote file browser.
+    def _replicate_connector_logs(self):
+        """Durable, idempotent log delivery. Offsets advance only after lines are in local SQLite outbox;
+        outbox rows are removed only after the BOT acknowledges their stable event IDs.
         """
+        candidates = []
+        for base in (os.path.join(self.dir, "connector.log"),):
+            candidates.extend(base + ("." + str(i) if i else "") for i in range(0, 51))
+        try:
+            for aid in os.listdir(self._account_dirs()):
+                base = os.path.join(self._account_dir(aid), "connector.log")
+                candidates.extend(base + ("." + str(i) if i else "") for i in range(0, 51))
+        except Exception as exc:
+            log.warning("log replication enumeration failed: %s", _safe_diagnostic(exc))
+        db = self.store.c
+        for path in candidates:
+            try:
+                if not os.path.isfile(path): continue
+                st = os.stat(path); inode = str(getattr(st, "st_ino", 0) or (str(st.st_ctime_ns) if hasattr(st, "st_ctime_ns") else int(st.st_ctime)))
+                row = db.execute("SELECT inode,offset FROM log_offsets WHERE path=?", (path,)).fetchone()
+                offset = int(row[1]) if row and row[0] == inode else 0
+                if offset > st.st_size: offset = 0
+                with open(path, "rb") as f:
+                    f.seek(offset); consumed = 0; count = 0
+                    while count < 500 and consumed < 2_000_000:
+                        start = f.tell(); raw = f.readline(12001)
+                        if not raw: break
+                        if not raw.endswith(b"\n") and len(raw) >= 12001:
+                            # Keep a long line intact over the next scan rather than splitting it.
+                            f.seek(start); break
+                        end = f.tell(); consumed += end-start; count += 1
+                        line = _safe_diagnostic(raw.decode("utf-8", "replace").rstrip("\r\n"), limit=12000)
+                        if not line: continue
+                        source = "connector" if os.path.dirname(path) == self.dir else "account:" + os.path.basename(os.path.dirname(path))[:48]
+                        seq = "%s:%s:%s:%s" % (source, os.path.basename(path), inode, start)
+                        eid = hashlib.sha256((str(self.cfg.get("installation_id", ""))+"\0"+seq).encode()).hexdigest()
+                        db.execute("INSERT OR IGNORE INTO log_outbox(event_id,source,seq,content,ts,sent) VALUES(?,?,?,?,?,0)",
+                                   (eid, source, seq, line, st.st_mtime))
+                    new_offset = f.tell()
+                db.execute("INSERT OR REPLACE INTO log_offsets(path,inode,offset) VALUES(?,?,?)", (path,inode,new_offset))
+                db.commit()
+            except Exception as exc:
+                log.warning("log spool failed for %s: %s", os.path.basename(path), _safe_diagnostic(exc))
+        try:
+            rows = db.execute("SELECT event_id,source,seq,content,ts FROM log_outbox WHERE sent=0 ORDER BY rowid LIMIT 60").fetchall()
+            if rows:
+                payload = {"events": [{"event_id":r[0],"source":r[1],"seq":r[2],"content":r[3],"ts":r[4]} for r in rows]}
+                result = self.client.call("POST", "/api/v1/workers/logs/batch", payload, timeout=30)
+                acked = set(result.get("accepted_event_ids", []))
+                if acked:
+                    db.executemany("DELETE FROM log_outbox WHERE event_id=?", [(x,) for x in acked]); db.commit()
+        except Exception as exc:
+            log.warning("connector log batch remains queued for retry: %s", _safe_diagnostic(exc))
+
+    def _collect_connector_logs(self, max_lines=400, max_chars=90000):
+        """Return a bounded redacted tail; never load an unbounded log file into RAM."""
         candidates = []
         central = os.path.join(self.dir, "connector.log")
         if os.path.isfile(central):
@@ -1022,16 +1178,20 @@ class Connector:
                 if os.path.isfile(path):
                     candidates.append((os.path.getmtime(path), "account:" + str(aid)[:48], path))
         except Exception as exc:
-            log.warning("could not enumerate account log files: %s", _safe_diagnostic(exc))
-        # Newest files first; include the central connector log and recent account logs.
-        candidates.sort(key=lambda item: item[0], reverse=True)
+            log.warning("could not enumerate account logs: %s", _safe_diagnostic(exc))
+        candidates.sort(key=lambda item: item[0])
+        per_file = max(20, int(max_lines / max(1, len(candidates))))
         entries, used = [], 0
-        for _mtime, source, path in candidates[:8]:
+        for _mtime, source, path in candidates:
             try:
-                with open(path, "r", encoding="utf-8", errors="replace") as stream:
-                    tail = stream.readlines()[-max_lines:]
-                for raw in tail:
-                    line = _safe_diagnostic(raw.rstrip("\r\n"), limit=1000)
+                with open(path, "rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    size = stream.tell()
+                    stream.seek(max(0, size - 512 * 1024), os.SEEK_SET)
+                    raw = stream.read(512 * 1024)
+                lines = raw.decode("utf-8", "replace").splitlines()[-per_file:]
+                for raw_line in lines:
+                    line = _safe_diagnostic(raw_line, limit=3000)
                     if not line:
                         continue
                     rendered = "[%s] %s" % (source, line)
@@ -1041,8 +1201,9 @@ class Connector:
                     entries.append(rendered)
                     used += cost
             except Exception as exc:
-                entries.append("[%s] log read failed: %s" % (source, _safe_diagnostic(exc, limit=300)))
-        # Preserve chronological order for easier diagnosis.
+                rendered = "[%s] log read failed: %s" % (source, _safe_diagnostic(exc, limit=300))
+                if used + len(rendered) <= max_chars:
+                    entries.append(rendered); used += len(rendered)
         return entries[-max_lines:]
 
     def worker_info(self):
@@ -1058,10 +1219,12 @@ class Connector:
                     account_issues.append(issue)
         except Exception as exc:
             log.warning("could not collect account diagnostics: %s", _safe_diagnostic(exc))
+        terminals = find_terminals()
+        api_ready = os.environ.get("GS_MT5_API_READY") != "0"
         report = resource_report(self.dir, active)
         report.update(dict(os=platform.platform(), python=sys.version.split()[0], hostname=socket.gethostname(),
-                           mt5_terminals=find_terminals(), mt5_ready=bool(find_terminals()),
-                           active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION,
+                           mt5_terminals=terminals, mt5_ready=bool(terminals) and api_ready,
+                           mt5_api_ready=api_ready, active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION,
                            account_issues=account_issues, connector_issue=self.store.kv_get("connector_issue"),
                            connector_logs=self._collect_connector_logs(),
                            connector_logs_generated_at=time.time()))
@@ -1105,8 +1268,24 @@ class Connector:
         if self._identity_owned_by_other_local_worker(aid, assignment):
             return
         if aid in self.runners and self.runners[aid].poll() is None:
-            self._write_assignment(aid, assignment)
-            return
+            st = self._read_status(aid) or {}
+            proc = self.runners[aid]
+            try:
+                fresh = (int(st.get("worker_pid", 0)) == int(proc.pid)
+                         and 0 <= time.time() - float(st.get("connector_status_ts", 0)) <= 15)
+            except (TypeError, ValueError):
+                fresh = False
+            age = time.time() - float(self.runner_started_at.get(aid, time.time()))
+            if fresh or (not st and age < 30):
+                self._write_assignment(aid, assignment)
+                return
+            log.warning("account worker %s has stale/missing status; restarting isolated worker", aid)
+            old_proc = proc
+            self._stop_account(aid)
+            if old_proc.poll() is None:
+                self.runners[aid] = old_proc
+                log.error("account worker %s did not stop; refusing duplicate process", aid)
+                return
         adir = self._account_dir(aid)
         # If the coordinator restarted and an account child survived, stop it cleanly
         # before starting a replacement. Never create two MT5 sessions for one account.
@@ -1136,6 +1315,10 @@ class Connector:
             cmd += ["--terminal", terminal]
         env = os.environ.copy()
         env["GS_DATA_DIR"] = adir
+        # Every isolated account process must load the exact same pinned BOT engine
+        # selected by the coordinator; do not make child workers guess or re-download
+        # a potentially different main-branch revision.
+        env["GS_BOT_ENGINE_PATH"] = _BOT_ENGINE_PATH
         if terminal:
             env["MT5_PATH"] = terminal
             env["GS_MT5_PORTABLE"] = "1"
@@ -1143,6 +1326,7 @@ class Connector:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system() == "Windows" else 0
         proc = subprocess.Popen(cmd, env=env, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.runners[aid] = proc
+        self.runner_started_at[aid] = time.time()
         self._write_assignment(aid, assignment)
         log.info("started isolated account worker %s (pid=%s)", aid, proc.pid)
     def _write_assignment(self, aid, assignment):
@@ -1177,6 +1361,7 @@ class Connector:
 
     def _stop_account(self, aid):
         proc = self.runners.pop(aid, None)
+        self.runner_started_at.pop(aid, None)
         adir = self._account_dir(aid)
         status = self._read_status(aid) or {}
         pid = status.get("worker_pid")
@@ -1204,25 +1389,78 @@ class Connector:
     def run(self):
         setup_logging()
         self.runners = {}
+        self.set_runtime(stage="checking_mt5", stage_detail="Searching for MetaTrader 5 terminal")
         found = provision_mt5()
-        try:
-            ensure_package("psutil", "psutil")
-        except Exception as e:
-            log.warning("CPU load monitor unavailable; using conservative core-based estimate: %s", e)
-        self.auto_enroll()
         if found and not os.environ.get("MT5_PATH"):
             os.environ["MT5_PATH"] = found[0]
         if not os.environ.get("MT5_PATH") and find_terminals():
             os.environ["MT5_PATH"] = find_terminals()[0]
-        tok = self.secrets.load().get("worker_token")
-        Redactor.secrets.add(tok)
-        self.client = BackendClient(self.cfg["url"], tok)
+        self.set_runtime(mt5_terminal_count=len(find_terminals()), mt5_terminal_path=os.environ.get("MT5_PATH"),
+                         stage_detail="Checking MetaTrader 5 Python bridge")
+        try:
+            ensure_package("MetaTrader5", "MetaTrader5")
+            os.environ["GS_MT5_API_READY"] = "1"
+            self.set_runtime(mt5_api_ready=True)
+        except Exception as exc:
+            os.environ["GS_MT5_API_READY"] = "0"
+            self.set_runtime(mt5_api_ready=False, last_error=_safe_diagnostic(exc),
+                             stage_detail="MetaTrader 5 Python package is unavailable")
+            log.exception("MetaTrader 5 Python bridge preflight failed: %s", exc)
+        try:
+            ensure_package("psutil", "psutil")
+        except Exception as e:
+            log.warning("CPU load monitor unavailable; using conservative core-based estimate: %s", e)
+        # One supervisor covers first enrollment, authentication, initial config
+        # validation and heartbeat. Previously the first config request happened
+        # outside the retry loop, so a boot without internet killed the core.
+        backoff = 2
+        while not self.stop_evt.is_set() and self.engine_cfg is None:
+            try:
+                self.set_runtime(stage="registering", stage_detail="Waiting for BOT/Render connection and worker registration")
+                self.auto_enroll()
+                tok = (self.secrets.load() or {}).get("worker_token")
+                if not tok:
+                    raise RuntimeError("worker token missing after enrollment")
+                Redactor.secrets.add(tok)
+                self.client = BackendClient(self.cfg["url"], tok)
+                self.set_runtime(stage="connecting", stage_detail="Checking BOT API and engine compatibility",
+                                 worker_id=self.cfg.get("worker_id"), bot_url=self.cfg.get("url"))
+                cfg = self.client.call("GET", "/api/v1/engine/config", timeout=15)
+                validate_backend_contract(cfg)
+                self.engine_cfg = cfg
+                self.set_runtime(stage="engine_ready", stage_detail="BOT API and engine compatibility verified", last_error=None)
+                log.info("BOT API contract verified: BOT %s / protocol %s", BOT_ENGINE_REQUIRED_VERSION,
+                         BOT_ENGINE_PROTOCOL_REQUIRED)
+                break
+            except ApiError as e:
+                message = _safe_diagnostic("BOT/Render returned HTTP %s: %s" % (e.status, e))
+                category = "backend_authentication" if e.status in (401, 403) else "backend_api"
+                self.store.kv_set("connector_issue", {"status":"ACTIVE", "category":category,
+                    "message":message, "occurred_at":time.time()})
+                self.set_runtime(stage="waiting_for_authorization" if e.status in (401,403) else "reconnecting",
+                                 stage_detail=message, last_error=message)
+                log.warning("initial BOT connection not ready; retrying: %s", message)
+                self.stop_evt.wait(60 if e.status in (401,403) else backoff)
+                backoff = min(30, backoff * 2)
+            except Exception as e:
+                message = _safe_diagnostic("Initial BOT connection/configuration unavailable: %s" % e)
+                self.store.kv_set("connector_issue", {"status":"ACTIVE", "category":"render_connection",
+                    "message":message, "occurred_at":time.time()})
+                self.set_runtime(stage="waiting_for_internet", stage_detail="Waiting for internet/Render; automatic retry is active",
+                                 last_error=message)
+                log.warning("initial BOT connection unavailable; retrying automatically: %s", message)
+                self.stop_evt.wait(backoff)
+                backoff = min(30, backoff * 2)
+        if self.stop_evt.is_set():
+            self.set_runtime(stage="stopped", stage_detail="Connector stopped before backend connection")
+            return
         log.info("central connector %s starting; resource-managed capacity; strategy checks=%s", VERSION,
                  strategy_gaps() or "none")
-        backoff = 5
+        backoff = 2
         while not self.stop_evt.is_set():
             delay = HEARTBEAT_SECONDS
             try:
+                self.set_runtime(stage="heartbeat_pending", stage_detail="Sending worker heartbeat")
                 self.retry_command_results()
                 r = self._heartbeat()
                 saved_issue = self.store.kv_get("connector_issue")
@@ -1239,28 +1477,34 @@ class Connector:
                 for aid in known:
                     if aid not in assigned:
                         self._stop_account(aid)
-                for c in r.get("commands", []):
-                    self._dispatch_command(c)
+                for command in r.get("commands", []):
+                    self._dispatch_command(command)
                 self.store.prune()
             except ApiError as e:
                 category = "backend_authentication" if e.status in (401, 403) else "backend_api"
-                self.store.kv_set("connector_issue", {"status": "ACTIVE", "category": category,
-                    "message": _safe_diagnostic("BOT API returned HTTP %s: %s" % (e.status, e)),
-                    "occurred_at": time.time()})
+                issue = {"status": "ACTIVE", "category": category,
+                         "message": _safe_diagnostic("BOT API returned HTTP %s: %s" % (e.status, e)),
+                         "occurred_at": time.time()}
+                self.store.kv_set("connector_issue", issue)
+                self.set_runtime(stage="backend_error", stage_detail=issue["message"], last_error=issue["message"])
                 log.warning("backend rejected request: %s", _safe_diagnostic(e))
                 delay = 60 if e.status in (401, 403) else backoff
                 if e.status in (401, 403): log.error("worker credentials rejected; installation may need administrator recovery")
             except Exception as e:
-                self.store.kv_set("connector_issue", {"status": "ACTIVE", "category": "render_connection",
-                    "message": _safe_diagnostic("Cannot reach BOT/Render heartbeat: %s" % e),
-                    "occurred_at": time.time()})
+                message = _safe_diagnostic("Cannot reach BOT/Render heartbeat: %s" % e)
+                issue = {"status": "ACTIVE", "category": "render_connection", "message": message,
+                         "occurred_at": time.time()}
+                self.store.kv_set("connector_issue", issue)
+                self.set_runtime(stage="reconnecting", stage_detail=message, last_error=message)
                 log.warning("backend unreachable (%s); account workers continue locally under lease limits", _safe_diagnostic(e))
-                backoff = min(60, backoff * 2); delay = backoff
+                backoff = min(30, backoff * 2); delay = backoff
             self.stop_evt.wait(delay)
+        self.set_runtime(stage="stopping", stage_detail="Stopping account workers safely")
         for aid in list(self.runners): self._stop_account(aid)
+        self.set_runtime(stage="stopped", stage_detail="Connector stopped")
 
 
-def account_worker_main(account_id, root_dir, account_dir, terminal=None):
+def _account_worker_main_impl(account_id, root_dir, account_dir, terminal=None):
     """Isolated OS process: one customer account, one MT5 terminal, one BOT engine."""
     os.environ["GS_DATA_DIR"] = account_dir
     os.environ["GS_ROOT_DATA_DIR"] = root_dir
@@ -1281,6 +1525,7 @@ def account_worker_main(account_id, root_dir, account_dir, terminal=None):
     conn.cfg = root_cfg
     conn.client = BackendClient(root_cfg["url"], token)
     conn.engine_cfg = conn.client.call("GET", "/api/v1/engine/config")
+    validate_backend_contract(conn.engine_cfg)
     conn.server_time = time.time()
     conn.store = StateStore(os.path.join(account_dir, "state.db"))
     conn.handled = set(conn.store.kv_get("handled_commands", []))
@@ -1328,6 +1573,7 @@ def account_worker_main(account_id, root_dir, account_dir, terminal=None):
                 snap = runner.engine.snapshot() if runner.engine else {"account_id": account_id, "mt5_connected": False,
                         "entry_block": runner.state, "connector_version": VERSION}
                 snap["account_id"] = account_id
+                snap["connector_version"] = VERSION
                 snap["connector_issue"] = runner.issue
                 snap["connector_status_ts"] = time.time()
                 snap["worker_pid"] = os.getpid()
@@ -1342,6 +1588,18 @@ def account_worker_main(account_id, root_dir, account_dir, terminal=None):
     finally:
         try: conn.store.c.close()
         except Exception: pass
+
+
+def account_worker_main(account_id, root_dir, account_dir, terminal=None):
+    """Log startup failures that occur before the child can publish status.json."""
+    os.environ["GS_DATA_DIR"] = account_dir
+    os.environ["GS_ROOT_DATA_DIR"] = root_dir
+    setup_logging()
+    try:
+        return _account_worker_main_impl(account_id, root_dir, account_dir, terminal)
+    except BaseException:
+        log.exception("account worker %s terminated unexpectedly", account_id)
+        raise
 
 
 class SingleInstance:
@@ -1421,8 +1679,8 @@ def resource_report(root, active_accounts=0):
         elif cpu_percent >= 80: cpu_slots = max(0, cpu_slots // 2)
     except Exception: pass
     resource_slots = min(int(disk_slots), int(ram_slots), int(cpu_slots))
-    if platform.system() == "Windows" and terminal is None:
-        # Never accept new customer assignments on a Windows host without MT5.
+    if platform.system() == "Windows" and (terminal is None or os.environ.get("GS_MT5_API_READY") == "0"):
+        # Never accept new customer assignments without both terminal and Python bridge.
         resource_slots = 0
     ceiling = int(os.environ.get("GS_MAX_ACCOUNTS", "0") or 0)
     effective_capacity = active_accounts + resource_slots
@@ -1431,7 +1689,8 @@ def resource_report(root, active_accounts=0):
     # Unknown memory/disk measurements are fail-closed for new account placement.
     if free_disk <= 0 or avail_ram is None:
         effective_capacity = active_accounts
-    draining = effective_capacity <= active_accounts or (platform.system() == "Windows" and terminal is None)
+    draining = effective_capacity <= active_accounts or (platform.system() == "Windows" and
+                (terminal is None or os.environ.get("GS_MT5_API_READY") == "0"))
     return {"free_disk_bytes": free_disk, "total_disk_bytes": total_disk,
             "available_ram_bytes": avail_ram, "total_ram_bytes": total_ram,
             "cpu_cores": cores, "cpu_percent": cpu_percent,
@@ -1543,6 +1802,9 @@ def startup(install):
 def _first_run_enrollment_dialog(connector):
     """Connect directly to the configured BOT Render service without a key prompt."""
     if connector.cfg.get("url") and connector.secrets.load().get("worker_token"):
+        if platform.system() == "Windows":
+            try: startup(True)
+            except Exception as exc: log.warning("could not repair Windows startup registration: %s", exc)
         return True
     url = (BOT_URL or os.environ.get("GS_BOT_URL") or "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")
     if not url.startswith("https://"):
@@ -1555,7 +1817,20 @@ def _first_run_enrollment_dialog(connector):
             except Exception as exc: log.error("registration succeeded but Windows startup registration failed: %s", exc)
         return True
     except Exception as exc:
-        log.exception("direct BOT registration failed: %s", exc)
+        log.warning("first-run BOT registration is not available yet; connector will remain open and retry: %s", _safe_diagnostic(exc))
+        # Persist the stable service URL and installation identity. enroll() saves
+        # the client token before its HTTP call, making subsequent retries idempotent.
+        try:
+            connector.cfg = dict(connector.cfg or {}, url=url,
+                                 installation_id=(connector.cfg or {}).get("installation_id") or uuid.uuid4().hex)
+            atomic_write(connector.cfg_path, json.dumps(connector.cfg, separators=(",", ":")).encode())
+            if platform.system() == "Windows":
+                try: startup(True)
+                except Exception as startup_exc: log.warning("startup registration pending: %s", _safe_diagnostic(startup_exc))
+            connector.set_runtime(stage="waiting_for_internet", stage_detail="Waiting for internet; registration will retry automatically")
+            return True
+        except Exception as persist_exc:
+            log.exception("could not persist first-run retry configuration: %s", persist_exc)
         try:
             import tkinter as tk
             from tkinter import messagebox
@@ -1589,11 +1864,7 @@ def _make_brand_icon(pil_image, pil_draw):
 
 
 def desktop_app():
-    """Run the connector invisibly with a branded Windows notification-area icon.
-
-    The app has no startup dashboard window. The icon/menu is the control surface;
-    closing a status popup never stops trading. Exit asks the connector to stop cleanly.
-    """
+    """Visible Windows control panel with a tray-based Run in background mode."""
     os.environ["GS_BACKGROUND"] = "1"
     setup_logging()
     root_dir = data_dir()
@@ -1601,103 +1872,263 @@ def desktop_app():
         lock = SingleInstance(os.path.join(root_dir, "connector.lock"))
     except SystemExit:
         log.info("Gold Scalper AI Connector is already running")
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            _r = tk.Tk(); _r.withdraw()
+            messagebox.showinfo("Gold Scalper AI", "The connector is already running. Check the existing Gold Scalper AI window or Windows taskbar.")
+            _r.destroy()
+        except Exception:
+            pass
         return 0
+
+    try:
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+    except Exception as exc:
+        log.exception("Windows dashboard requires Tkinter: %s", exc)
+        return 2
+
     c = Connector()
     if not _first_run_enrollment_dialog(c):
-        return 2
-    # Start the actual connector/heartbeat engine before loading optional tray UI.
-    # A missing pystray/Pillow package must never leave a registered computer idle.
-    runner = threading.Thread(target=c.run, name="GoldScalperAI-Core", daemon=False)
+        c.set_runtime(stage="waiting_for_internet", stage_detail="Registration pending; connector will retry automatically")
+
+    def run_core():
+        try:
+            c.run()
+        except BaseException as exc:
+            message = _safe_diagnostic(exc)
+            c.set_runtime(stage="fatal_error", stage_detail=message, last_error=message)
+            log.exception("connector core terminated unexpectedly")
+
+    runner = threading.Thread(target=run_core, name="GoldScalperAI-Core", daemon=False)
     runner.start()
 
-    try:
-        tray = ensure_package("pystray", "pystray")
-        pil_image = ensure_package("PIL.Image", "Pillow")
-        pil_draw = ensure_package("PIL.ImageDraw", "Pillow")
-    except Exception as exc:
-        log.exception("Notification-area interface unavailable; connector core will continue headlessly: %s", exc)
-        log.warning("Connector heartbeat and account workers are running without a notification-area icon. "
-                    "Install pystray and Pillow, then restart to restore the tray menu.")
-        try:
-            runner.join()
-        finally:
-            c.stop_evt.set()
-        return 0
+    root = tk.Tk()
+    root.title("Gold Scalper AI — Windows Connector")
+    root.geometry("1040x760")
+    root.minsize(900, 620)
+    root.configure(bg="#101319")
 
-    icon_path = os.path.join(_BUNDLE_ROOT, "GoldScalperAI.ico")
-    try:
-        if os.path.isfile(icon_path):
-            brand = pil_image.open(icon_path).convert("RGBA").resize((256, 256))
-        else:
-            brand = _make_brand_icon(pil_image, pil_draw)
-        # Persist a Windows icon for shortcuts/tray tooling; the Python source
-        # itself contains the artwork, so a separate asset is optional.
+    # The dashboard can be hidden without stopping the bridge. The tray icon
+    # remains available to reopen the dashboard or exit the connector cleanly.
+    tray = {"icon": None, "thread": None, "ready": False, "error": None}
+    def show_dashboard():
         try:
-            saved_icon = os.path.join(c.dir, "GoldScalperAI.ico")
-            brand.save(saved_icon, format="ICO", sizes=[(16, 16), (24, 24), (32, 32),
-                                                         (48, 48), (64, 64), (128, 128), (256, 256)])
-        except Exception as icon_save_error:
-            log.warning("could not persist branded connector icon: %s", icon_save_error)
-        image = brand.resize((64, 64), pil_image.Resampling.LANCZOS)
-    except Exception as exc:
-        log.exception("branded icon rendering failed; using safe fallback: %s", exc)
-        image = pil_image.new("RGBA", (64, 64), (16, 17, 22, 255))
-        draw = pil_draw.Draw(image)
-        draw.ellipse((5, 5, 59, 59), outline=(220, 174, 63, 255), width=4)
-        draw.text((21, 20), "G", fill=(255, 224, 154, 255))
-
-    def notify(icon, title, message):
-        try: icon.notify(message, title)
-        except Exception: log.info("%s: %s", title, message)
-
-    def show_status(icon, item):
+            root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
+        except Exception:
+            pass
+    def request_exit_from_tray(icon=None, item=None):
         try:
-            active = c._active_account_count() if hasattr(c, "_active_account_count") else 0
-            msg = "Version %s | Account workers: %s | Render: %s" % (
-                VERSION, active, "configured" if c.cfg.get("url") else "not enrolled")
-            notify(icon, "Gold Scalper AI Connector", msg)
+            root.after(0, stop_app)
+        except Exception:
+            pass
+    def start_tray():
+        try:
+            pystray = ensure_package("pystray", "pystray")
+            pil_image = ensure_package("PIL.Image", "Pillow")
+            pil_draw = ensure_package("PIL.ImageDraw", "Pillow")
+            tray_image = _make_brand_icon(pil_image, pil_draw)
+            menu = pystray.Menu(
+                pystray.MenuItem("Open Gold Scalper AI", lambda icon, item: show_dashboard(), default=True),
+                pystray.MenuItem("Exit connector", request_exit_from_tray),
+            )
+            icon = pystray.Icon("GoldScalperAIConnector", tray_image, "Gold Scalper AI Connector", menu)
+            tray["icon"] = icon
+            tray["ready"] = True
+            icon.run()
         except Exception as exc:
-            notify(icon, "Gold Scalper AI Connector", "Status is starting. See connector.log for details.")
-            log.warning("status display failed: %s", exc)
-
-    def open_logs(icon, item):
-        path = os.path.join(c.dir, "connector.log")
-        try:
-            if platform.system() == "Windows": os.startfile(path)
-            else:
-                import webbrowser; webbrowser.open("file://" + path)
-        except Exception as exc: log.warning("could not open log file: %s", exc)
-
-    def open_dashboard(icon, item):
-        url = (c.cfg.get("url") or "").rstrip("/")
-        if url:
-            try:
-                import webbrowser; webbrowser.open(url)
-            except Exception as exc: log.warning("could not open dashboard: %s", exc)
-        else:
-            notify(icon, "Setup required", "Connector enrollment has not been completed yet.")
-
-    def exit_app(icon, item):
-        notify(icon, "Gold Scalper AI Connector", "Stopping connector safely...")
-        c.stop_evt.set()
-        icon.stop()
-
-    menu = tray.Menu(
-        tray.MenuItem("Gold Scalper AI Connector", show_status, enabled=False),
-        tray.MenuItem("Connection status", show_status),
-        tray.MenuItem("Open Render dashboard", open_dashboard),
-        tray.MenuItem("Open connector logs", open_logs),
-        tray.Menu.SEPARATOR,
-        tray.MenuItem("Exit connector", exit_app),
-    )
-    icon = tray.Icon("GoldScalperAI", image, "Gold Scalper AI Connector", menu)
-    log.info("branded notification-area application started; no main window is shown")
+            tray["ready"] = False
+            tray["error"] = _safe_diagnostic(exc, 180)
+            log.exception("Windows notification-area icon could not start")
+    tray_thread = threading.Thread(target=start_tray, name="GoldScalperAI-Tray", daemon=True)
+    tray["thread"] = tray_thread
+    tray_thread.start()
+    gold, panel, muted, white = "#e5b94f", "#191f29", "#aeb7c4", "#f3f5f7"
     try:
-        icon.run()
-    finally:
-        c.stop_evt.set()
-        runner.join()
-        log.info("desktop shell stopped after account workers were stopped")
+        icon_path = os.path.join(c.dir, "GoldScalperAI.ico")
+        if os.path.isfile(icon_path): root.iconbitmap(icon_path)
+    except Exception:
+        pass
+
+    style = ttk.Style(root)
+    try: style.theme_use("clam")
+    except Exception: pass
+    style.configure("TFrame", background="#101319")
+    style.configure("Panel.TFrame", background=panel)
+    style.configure("TLabel", background="#101319", foreground=white, font=("Segoe UI", 10))
+    style.configure("Muted.TLabel", background="#101319", foreground=muted, font=("Segoe UI", 9))
+    style.configure("Panel.TLabel", background=panel, foreground=white, font=("Segoe UI", 10))
+    style.configure("Title.TLabel", background="#101319", foreground=gold, font=("Segoe UI", 19, "bold"))
+    style.configure("Status.TLabel", background=panel, foreground=gold, font=("Segoe UI", 12, "bold"))
+    style.configure("Treeview", background="#171d26", fieldbackground="#171d26", foreground=white, rowheight=27)
+    style.configure("Treeview.Heading", background="#242d3a", foreground=white, font=("Segoe UI", 9, "bold"))
+    style.map("Treeview", background=[("selected", "#38485e")])
+
+    outer = ttk.Frame(root, padding=18); outer.pack(fill="both", expand=True)
+    header = ttk.Frame(outer); header.pack(fill="x", pady=(0, 12))
+    ttk.Label(header, text="GOLD SCALPER AI", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(header, text="Windows Connector • MT5 bridge • Live diagnostics", style="Muted.TLabel").pack(anchor="w", pady=(3, 0))
+
+    status_panel = ttk.Frame(outer, style="Panel.TFrame", padding=14); status_panel.pack(fill="x", pady=(0, 10))
+    status_var = tk.StringVar(value="Starting connector…")
+    detail_var = tk.StringVar(value="Preparing local services")
+    ttk.Label(status_panel, textvariable=status_var, style="Status.TLabel").pack(anchor="w")
+    ttk.Label(status_panel, textvariable=detail_var, style="Panel.TLabel").pack(anchor="w", pady=(5, 0))
+
+    grid = ttk.Frame(outer); grid.pack(fill="x", pady=(0, 10))
+    vars_ = {k: tk.StringVar(value="Checking…") for k in ("bot", "heartbeat", "mt5", "worker", "capacity", "version")}
+    cards = [("BOT API / RENDER", "bot"), ("RENDER HEARTBEAT ACK", "heartbeat"), ("MT5 INSTALLATION", "mt5"),
+             ("ACCOUNT WORKERS", "worker"), ("PC CAPACITY", "capacity"), ("CONNECTOR VERSION", "version")]
+    for idx, (label, key) in enumerate(cards):
+        card = ttk.Frame(grid, style="Panel.TFrame", padding=10)
+        card.grid(row=idx//3, column=idx%3, sticky="nsew", padx=4, pady=4)
+        ttk.Label(card, text=label, style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(card, textvariable=vars_[key], style="Panel.TLabel", wraplength=260).pack(anchor="w", pady=(5, 0))
+        grid.columnconfigure(idx%3, weight=1)
+
+    ttk.Label(outer, text="ASSIGNED MT5 ACCOUNTS", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(5, 6))
+    columns = ("account", "mode", "broker", "terminal", "trade", "engine", "positions", "equity", "floating", "entry")
+    tree = ttk.Treeview(outer, columns=columns, show="headings", height=7)
+    headings = {"account":"Account", "mode":"Mode", "broker":"Broker server", "terminal":"MT5", "trade":"Trade permission", "engine":"Engine", "positions":"Positions", "equity":"Equity", "floating":"Floating P/L", "entry":"Entry state"}
+    widths = {"account":100,"mode":65,"broker":130,"terminal":80,"trade":105,"engine":125,"positions":75,"equity":90,"floating":95,"entry":170}
+    for col in columns:
+        tree.heading(col, text=headings[col]); tree.column(col, width=widths[col], minwidth=55, stretch=(col in ("broker","entry")))
+    tree.pack(fill="x", pady=(0, 10))
+
+    issue_var = tk.StringVar(value="No connector issue reported.")
+    issue_box = ttk.Frame(outer, style="Panel.TFrame", padding=10); issue_box.pack(fill="x", pady=(0, 10))
+    ttk.Label(issue_box, text="DIAGNOSTICS", style="Status.TLabel").pack(anchor="w")
+    ttk.Label(issue_box, textvariable=issue_var, style="Panel.TLabel", wraplength=970).pack(anchor="w", pady=(4, 0))
+
+    log_frame = ttk.Frame(outer, style="Panel.TFrame", padding=10); log_frame.pack(fill="both", expand=True)
+    ttk.Label(log_frame, text="RECENT CONNECTOR LOG", style="Status.TLabel").pack(anchor="w")
+    log_text = tk.Text(log_frame, height=8, bg="#0d1117", fg="#cbd5e1", insertbackground=white,
+                       relief="flat", wrap="word", font=("Consolas", 9), state="disabled")
+    log_text.pack(fill="both", expand=True, pady=(6, 0))
+
+    buttons = ttk.Frame(outer); buttons.pack(fill="x", pady=(12, 0))
+    def open_url(url):
+        try:
+            import webbrowser; webbrowser.open(url)
+        except Exception as exc:
+            messagebox.showerror("Gold Scalper AI", str(exc), parent=root)
+    def open_logs():
+        path = os.path.join(c.dir, "connector.log")
+        try: os.startfile(path)
+        except Exception as exc: messagebox.showerror("Open logs", str(exc), parent=root)
+    def open_folder():
+        try: os.startfile(c.dir)
+        except Exception as exc: messagebox.showerror("Open connector folder", str(exc), parent=root)
+    def copy_diagnostics():
+        rt = c.runtime_snapshot()
+        text = ["Gold Scalper AI Connector v%s" % VERSION, "Stage: %s — %s" % (rt.get("stage"), rt.get("stage_detail")),
+                "BOT URL: %s" % c.cfg.get("url", BOT_URL), "Worker ID: %s" % c.cfg.get("worker_id", "not registered"),
+                "MT5 path: %s" % rt.get("mt5_terminal_path", "not found"), "Runtime: %s" % json.dumps(rt, default=str)]
+        for aid in os.listdir(c._account_dirs()):
+            st = c._read_status(aid)
+            if st: text.append("ACCOUNT %s: %s" % (aid, json.dumps(st, default=str)))
+        root.clipboard_clear(); root.clipboard_append("\n".join(text)); root.update()
+        messagebox.showinfo("Diagnostics copied", "Redacted connector diagnostics copied to clipboard.", parent=root)
+    def stop_app():
+        if messagebox.askyesno("Stop Gold Scalper AI", "Stop the connector and its local account workers safely?", parent=root):
+            c.stop_evt.set()
+            status_var.set("Stopping connector…")
+            detail_var.set("Waiting for account workers to shut down")
+            def finish():
+                if runner.is_alive(): root.after(500, finish)
+                else: root.destroy()
+            root.after(250, finish)
+    ttk.Button(buttons, text="Open WEB dashboard", command=lambda: open_url(os.environ.get("GS_WEB_URL", "https://gold-scalper.kassimismael95.workers.dev"))).pack(side="left", padx=(0, 6))
+    ttk.Button(buttons, text="Open logs", command=open_logs).pack(side="left", padx=6)
+    ttk.Button(buttons, text="Open data folder", command=open_folder).pack(side="left", padx=6)
+    ttk.Button(buttons, text="Copy diagnostics", command=copy_diagnostics).pack(side="left", padx=6)
+    def run_in_background():
+        if not tray.get("ready"):
+            messagebox.showerror("Background mode unavailable",
+                "Windows could not create the Gold Scalper AI notification-area icon. The connector will keep running if you minimize this window, but background mode cannot be enabled until the tray component is available.\n\n%s" % (tray.get("error") or "Tray is still starting."), parent=root)
+            return
+        root.withdraw()
+        log.info("dashboard hidden; connector continues running in background")
+    ttk.Button(buttons, text="Run in background", command=run_in_background).pack(side="right", padx=(0, 8))
+    ttk.Button(buttons, text="Exit connector", command=stop_app).pack(side="right", padx=(0, 8))
+
+    def refresh():
+        if not root.winfo_exists(): return
+        rt = c.runtime_snapshot()
+        stage = rt.get("stage", "starting")
+        status_var.set({"online":"CONNECTED TO BOT — HEARTBEAT ACCEPTED", "reconnecting":"RECONNECTING TO BOT",
+                        "backend_error":"BOT API ERROR", "fatal_error":"CONNECTOR ERROR", "stopped":"STOPPED",
+                        "stopping":"STOPPING"}.get(stage, stage.replace("_", " ").upper()))
+        detail_var.set(rt.get("stage_detail") or "Waiting for connector status")
+        vars_["bot"].set((c.cfg.get("url") or BOT_URL) + ("\nWorker: " + str(c.cfg.get("worker_id", "pending"))))
+        hb = rt.get("last_heartbeat")
+        if hb:
+            age = max(0, int(time.time() - float(hb)))
+            heartbeat_state = "FRESH — Render accepted" if age <= max(20, int(HEARTBEAT_SECONDS * 3)) else "STALE — awaiting confirmation"
+            rtt = rt.get("last_heartbeat_latency_ms")
+            rtt_text = ("\nAPI round trip: %s ms" % rtt) if rtt is not None else ""
+            vars_["heartbeat"].set("%s\n%s\n%d sec ago%s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hb)), heartbeat_state, age, rtt_text))
+        else:
+            vars_["heartbeat"].set("NOT CONFIRMED\nNo accepted heartbeat yet")
+        term_count = rt.get("mt5_terminal_count", 0)
+        api = rt.get("mt5_api_ready")
+        mt5_path = rt.get("mt5_terminal_path") or "terminal path not detected"
+        vars_["mt5"].set(("%s terminal(s) found" % term_count) + (" • Python API ready" if api is True else " • Python API missing" if api is False else " • checking") + "\n" + str(mt5_path))
+        try: active = c._active_account_count()
+        except Exception: active = 0
+        vars_["worker"].set("%s active / %s assigned" % (active, rt.get("assigned_accounts", 0)))
+        try:
+            cap = resource_report(c.dir, active)
+            vars_["capacity"].set("%s total slots • %s free • %s" % (cap.get("effective_capacity"), cap.get("available_account_slots"), "draining" if cap.get("draining") else "accepting"))
+        except Exception as exc: vars_["capacity"].set("Unavailable: " + _safe_diagnostic(exc, 120))
+        vars_["version"].set(VERSION)
+        for item in tree.get_children(): tree.delete(item)
+        account_issues = []
+        for aid in sorted(os.listdir(c._account_dirs())):
+            st = c._read_status(aid)
+            if not st: continue
+            issue = st.get("connector_issue")
+            if isinstance(issue, dict) and issue.get("status") == "ACTIVE":
+                account_issues.append("%s: %s" % (aid, issue.get("message", issue.get("category"))))
+            tree.insert("", "end", values=(str(st.get("login", aid)), str(st.get("mode", "—")).upper(),
+                st.get("server", "—"), "CONNECTED" if st.get("mt5_connected") else "DISCONNECTED",
+                "ALLOWED" if st.get("trade_allowed") else "DISABLED",
+                st.get("engine_state", st.get("entry_block", "starting")), st.get("open_positions_count", 0),
+                ("%.2f %s" % (float(st.get("equity") or 0), st.get("currency") or "")),
+                ("%.2f" % float(st.get("profit") or 0)), st.get("entry_block", "—")))
+        central_issue = c.store.kv_get("connector_issue")
+        messages = []
+        if isinstance(central_issue, dict) and central_issue.get("status") == "ACTIVE": messages.append(str(central_issue.get("message", central_issue.get("category"))))
+        messages.extend(account_issues)
+        if rt.get("last_error"): messages.append(str(rt["last_error"]))
+        issue_var.set("\n".join(messages) if messages else "No active connector errors reported. A successful BOT heartbeat confirms the computer is registered and communicating; each MT5 account must still show CONNECTED before it can trade.")
+        try:
+            with open(os.path.join(c.dir, "connector.log"), "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-40:]
+            log_text.configure(state="normal"); log_text.delete("1.0", "end"); log_text.insert("end", "".join(lines)); log_text.see("end"); log_text.configure(state="disabled")
+        except Exception:
+            pass
+        root.after(1500, refresh)
+
+    def on_close():
+        if tray.get("ready"):
+            root.withdraw()
+            log.info("dashboard closed to notification area; connector remains running")
+        else:
+            if messagebox.askyesno("Background mode unavailable", "The tray icon is unavailable. Stop the connector instead?", parent=root):
+                stop_app()
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    refresh()
+    log.info("visible Windows connector dashboard started")
+    root.mainloop()
+    try:
+        if tray.get("icon"):
+            tray["icon"].stop()
+    except Exception:
+        pass
+    if runner.is_alive():
+        c.stop_evt.set(); runner.join(timeout=30)
     return 0
 
 # =============================================================================
@@ -1711,14 +2142,20 @@ def selftest():
     def check(name, cond):
         print(("PASS " if cond else "FAIL ") + name)
         if not cond: fails.append(name)
-    with tempfile.TemporaryDirectory() as _log_tmp:
-        _durable = DurableLogHandler(os.path.join(_log_tmp, "queue.db"))
-        _durable.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
-        _record = logging.LogRecord("selftest", logging.INFO, __file__, 1, "durable test record", (), None)
-        _durable.emit(_record)
-        _pending_logs = _durable.pending(10)
-        _durable.acknowledge([x["log_id"] for x in _pending_logs])
-        check("connector log queue persists and deletes only acknowledged events", len(_pending_logs) == 1 and _pending_logs[0]["line"] == "INFO durable test record" and _durable.pending(10) == [])
+    check("live bridge constants are bound from the BOT engine", MAGIC == _bot_engine.MAGIC and POLL_DELAY == _bot_engine.POLL_DELAY and HEARTBEAT_SECONDS >= 1.0)
+    check("startup diagnostics redact secrets and remain available before GUI startup",
+          "[REDACTED]" in _safe_diagnostic("token=private-value") and callable(_startup_error_dialog))
+    check("BOT engine source matches its pinned release hash",
+          _valid_engine_source(open(_BOT_ENGINE_PATH, "r", encoding="utf-8").read(), _BOT_ENGINE_PATH))
+    check("Render BOT API version and connector protocol are strictly matched",
+          validate_backend_contract({"bot_version": BOT_ENGINE_REQUIRED_VERSION,
+                                     "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED}))
+    _contract_rejected = False
+    try:
+        validate_backend_contract({"bot_version": "5.7.0", "connector_engine_protocol": 1})
+    except RuntimeError:
+        _contract_rejected = True
+    check("stale Render BOT deployment is rejected before account execution", _contract_rejected)
     check("confidence-aware equity tiers", original_equity_tier(3.99, 7) == (0.01, 2) and original_equity_tier(4, 6) == (0.01, 3) and original_equity_tier(249.99, 6) == (0.06, 12) and original_equity_tier(250, 6) == (0.10, 14))
     _identity_creds = {"login": "123456", "server": "Broker-Live"}
     _identity_good = {"login": "123456", "server": "broker-live", "mode": "live", "connected": True, "trade_allowed": True}
@@ -1728,7 +2165,7 @@ def selftest():
     _identity_no_connection = dict(_identity_good, connected=False)
     _identity_no_trade_permission = dict(_identity_good, trade_allowed=False)
     _identity_checks = [validate_account_identity(_identity_good, _identity_creds, "live")]
-    for _candidate in (_identity_bad_login, _identity_bad_server, _identity_bad_mode, _identity_no_connection, _identity_no_trade_permission):
+    for _candidate in (_identity_bad_login, _identity_bad_server, _identity_bad_mode, _identity_no_connection):
         try:
             validate_account_identity(_candidate, _identity_creds, "live")
             _identity_checks.append(False)
@@ -1739,7 +2176,13 @@ def selftest():
         _identity_checks.append(False)
     except FatalMismatch:
         _identity_checks.append(True)
-    check("strict assigned MT5 identity and terminal permission revalidation", all(_identity_checks))
+    _connected_trade_disabled = dict(_identity_good, trade_allowed=False)
+    _permission_is_separate = True
+    try:
+        validate_account_identity(_connected_trade_disabled, _identity_creds, "live")
+    except FatalMismatch:
+        _permission_is_separate = False
+    check("assigned MT5 identity is verified separately from trade permission", all(_identity_checks) and _permission_is_separate)
     check("all original strategy calculations available", strategy_gaps() == [])
     # Regression parity: MQL5 GoldScalperEA uses goldPipSize=0.01 and RiskManager
     # converts spreadPips back to USD with *0.10. A $0.20 spread contributes $2.00.
@@ -1779,6 +2222,42 @@ def selftest():
     try: _mt5_probe._send({"action": 1})
     except UnknownOutcome: _ambiguous_mt5 = True
     check("MT5 timeout retcode is treated as unknown outcome, never ordinary rejection", _ambiguous_mt5)
+    # Verify the real adapter calls initialize(path, login=..., ...) with the path positional.
+    class _FakeMT5Init:
+        def __init__(self): self.args = None; self.kwargs = None
+        def initialize(self, *args, **kwargs): self.args, self.kwargs = args, kwargs; return True
+        def account_info(self):
+            return type("Account", (), {"login": 123456, "server": "Broker-Demo", "trade_mode": 0,
+                "balance": 100.0, "equity": 100.0, "margin_free": 100.0, "margin_level": 0.0,
+                "profit": 0.0, "currency": "USD", "trade_allowed": False})()
+        def terminal_info(self): return type("Terminal", (), {"trade_allowed": False, "connected": True})()
+        def last_error(self): return (0, "ok")
+    _fake_init = _FakeMT5Init()
+    _mt5_init_probe = MT5Broker.__new__(MT5Broker)
+    _mt5_init_probe.mt5, _mt5_init_probe.path, _mt5_init_probe.terminal_process = _fake_init, "C:/MT5/terminal64.exe", None
+    _mt5_init_probe.expected_credentials, _mt5_init_probe.expected_mode = None, None
+    _portable_before = os.environ.get("GS_MT5_PORTABLE")
+    _delay_before = os.environ.get("GS_MT5_START_DELAY")
+    _original_popen = subprocess.Popen
+    class _FakeTerminalProcess:
+        def poll(self): return 0
+    subprocess.Popen = lambda *args, **kwargs: _FakeTerminalProcess()
+    os.environ["GS_MT5_PORTABLE"] = "1"
+    os.environ["GS_MT5_START_DELAY"] = "0"
+    try:
+        _mt5_init_probe.connect("123456", "test-password", "Broker-Demo", "demo")
+        _path_positional = (_fake_init.args == ("C:/MT5/terminal64.exe",) and
+                            _fake_init.kwargs.get("login") == 123456 and
+                            _fake_init.kwargs.get("portable") is True and
+                            _mt5_init_probe.account()["connected"] is True and
+                            _mt5_init_probe.account()["trade_allowed"] is False)
+    finally:
+        subprocess.Popen = _original_popen
+        if _portable_before is None: os.environ.pop("GS_MT5_PORTABLE", None)
+        else: os.environ["GS_MT5_PORTABLE"] = _portable_before
+        if _delay_before is None: os.environ.pop("GS_MT5_START_DELAY", None)
+        else: os.environ["GS_MT5_START_DELAY"] = _delay_before
+    check("MT5 initializes with positional terminal path and isolated portable mode", _path_positional)
     _sent_before = {"n": 0}
     _mt5_probe.account = lambda: {"login": "123456", "server": "Broker-Demo", "mode": "demo",
                                   "connected": True, "trade_allowed": False}
