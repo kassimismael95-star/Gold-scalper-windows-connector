@@ -9,8 +9,8 @@ lease, command transport, broker execution and broker-result verification. It co
 
 WINDOWS USE (64-bit Windows, Python 3.9+ installed once):
   1. Install/run the connector release. If the paired BOT engine is not bundled locally,
-     the connector downloads the pinned compatible GoldScalperAI_BOT.py from the separate
-     BOT GitHub repository and verifies its version, protocol and SHA-256 before import.
+     the connector downloads the current GoldScalperAI_BOT.py from the separate
+     BOT GitHub repository and verifies its connector protocol and required API before import.
   2. Run: python GoldScalperAI_CONNECTOR.py
   3. The dashboard reports Render registration/heartbeat, MT5 terminal, account workers and diagnostics.
      Use Run in background to hide the dashboard while the bridge keeps running; reopen it
@@ -26,10 +26,18 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.9.0"
-BOT_ENGINE_REQUIRED_VERSION = "5.9.0"
-BOT_ENGINE_REQUIRED_SHA256 = "b2725a0e8aa0e9861d7f39347c824afa67a297ff82eb6ced65de1ce17d5ebb54"
+VERSION = "5.9.2"
+# Release labels are diagnostic only. Runtime compatibility is determined by the
+# stable connector protocol, config schema, and required engine API.
 BOT_ENGINE_PROTOCOL_REQUIRED = 1
+BACKEND_CONFIG_SCHEMA_REQUIRED = 1
+REQUIRED_BACKEND_CAPABILITIES = frozenset({
+    "worker_bearer_auth_v1", "worker_register_v1", "worker_heartbeat_v1",
+    "engine_config_v1", "worker_command_ack_v1", "worker_command_result_v1",
+    "worker_account_credentials_v1", "worker_log_ingest_v1",
+    "account_assignment_v1", "account_telemetry_v1", "position_events_v1",
+    "worker_lease_v1",
+})
 BOT_ENGINE_SOURCE_URL = os.environ.get(
     "GS_BOT_ENGINE_URL",
     "https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/main/GoldScalperAI_BOT.py",
@@ -552,7 +560,7 @@ def _read_engine_metadata(source):
             targets = node.targets if isinstance(node, _ast.Assign) else [node.target]
             value_node = node.value
             for target in targets:
-                if isinstance(target, _ast.Name) and target.id in ("VERSION", "CONNECTOR_ENGINE_PROTOCOL"):
+                if isinstance(target, _ast.Name) and target.id in ("VERSION", "CONNECTOR_ENGINE_PROTOCOL", "ENGINE_CONFIG_SCHEMA"):
                     try:
                         values[target.id] = _ast.literal_eval(value_node)
                     except Exception:
@@ -565,15 +573,12 @@ def _valid_engine_source(source, origin):
         compile(source, origin, "exec")
     except Exception as exc:
         raise RuntimeError("BOT engine source is invalid (%s): %s" % (origin, exc))
-    if str(metadata.get("VERSION")) != BOT_ENGINE_REQUIRED_VERSION:
-        raise RuntimeError("BOT engine version mismatch at %s: need %s, found %s" %
-                           (origin, BOT_ENGINE_REQUIRED_VERSION, metadata.get("VERSION", "unknown")))
     if metadata.get("CONNECTOR_ENGINE_PROTOCOL") != BOT_ENGINE_PROTOCOL_REQUIRED:
-        raise RuntimeError("BOT engine connector protocol mismatch at %s" % origin)
-    normalized = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-    digest = hashlib.sha256(normalized).hexdigest()
-    if digest != BOT_ENGINE_REQUIRED_SHA256:
-        raise RuntimeError("BOT engine integrity hash mismatch at %s: expected the paired 5.9.0 release" % origin)
+        raise RuntimeError("BOT engine connector protocol is incompatible at %s: expected protocol %s, found %s" %
+                           (origin, BOT_ENGINE_PROTOCOL_REQUIRED, metadata.get("CONNECTOR_ENGINE_PROTOCOL", "missing")))
+    # VERSION is deliberately not compared: it is useful diagnostic metadata,
+    # not a compatibility gate. The required runtime API is checked immediately
+    # after import, before any account worker can start.
     return True
 
 def _download_compatible_engine():
@@ -592,7 +597,8 @@ def _download_compatible_engine():
     _valid_engine_source(source, BOT_ENGINE_SOURCE_URL)
     destination = os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py")
     atomic_write(destination, source.encode("utf-8"))
-    log.info("downloaded compatible BOT engine %s from its separate GitHub repository", BOT_ENGINE_REQUIRED_VERSION)
+    log.info("downloaded BOT engine %s (protocol %s) from its separate GitHub repository",
+             _read_engine_metadata(source).get("VERSION", "unknown"), BOT_ENGINE_PROTOCOL_REQUIRED)
     return destination
 
 _engine_override = os.environ.get("GS_BOT_ENGINE_PATH", "").strip()
@@ -628,9 +634,10 @@ if not _BOT_ENGINE_PATH and not _engine_override:
 if not _BOT_ENGINE_PATH:
     _message = ("A compatible BOT engine was not found. BOT and CONNECTOR are separate projects; "
                 "the connector tried the local engine and the BOT GitHub repository. "
-                "The BOT repository must contain GoldScalperAI_BOT.py version %s with connector "
-                "protocol %s. Details: %s" %
-                (BOT_ENGINE_REQUIRED_VERSION, BOT_ENGINE_PROTOCOL_REQUIRED, " | ".join(_engine_errors)))
+                "The BOT repository must contain GoldScalperAI_BOT.py using connector protocol %s "
+                "and the required engine API. Release labels are not used as compatibility gates. "
+                "Details: %s" %
+                (BOT_ENGINE_PROTOCOL_REQUIRED, " | ".join(_engine_errors)))
     _startup_error_dialog(_message)
     raise RuntimeError(_message)
 _spec = _importlib_util.spec_from_file_location("gold_scalper_bot_engine", _BOT_ENGINE_PATH)
@@ -715,11 +722,25 @@ class BackendClient:
         if not (url.startswith("https://") or "localhost" in url or "127.0.0.1" in url or os.environ.get("GS_ALLOW_HTTP") == "1"):
             raise ValueError("BOT url must be https")
         self.url, self.token, self.s = url.rstrip("/"), token, requests.Session()
+        # Retry only connection establishment failures. Do not replay a request
+        # after a response may have been processed; the outer supervisor retries
+        # the durable/idempotent operation with its own backoff.
+        try:
+            from requests.adapters import HTTPAdapter
+            from urllib3.util.retry import Retry
+            retry = Retry(total=4, connect=4, read=0, status=0, backoff_factor=0.6,
+                          allowed_methods=frozenset(["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"]))
+            adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=16)
+            self.s.mount("https://", adapter)
+            self.s.mount("http://", adapter)
+        except Exception as exc:
+            log.warning("HTTP connection retry adapter unavailable; supervisor retry remains active: %s", _safe_diagnostic(exc))
     def call(self, method, path, body=None, timeout=15):
         h = {"Content-Type": "application/json", "User-Agent": "GoldScalperConnector/" + VERSION}
         if self.token:
             h["Authorization"] = "Bearer " + self.token
-        r = self.s.request(method, self.url + path, json=body, headers=h, timeout=timeout)
+        request_timeout = timeout if isinstance(timeout, tuple) else (5, timeout)
+        r = self.s.request(method, self.url + path, json=body, headers=h, timeout=request_timeout)
         try:
             data = r.json()
         except ValueError:
@@ -729,16 +750,33 @@ class BackendClient:
         return data
 
 def validate_backend_contract(config):
+    """Validate the stable API contract, not an exact BOT release string."""
     if not isinstance(config, dict):
         raise RuntimeError("BOT engine config response is not a JSON object")
-    actual_version = str(config.get("bot_version", ""))
+    # bot_version is displayed for diagnostics only. It must never gate a
+    # compatible connector/backend pair.
+    actual_version = str(config.get("bot_version", "unknown")).strip() or "unknown"
     actual_protocol = config.get("connector_engine_protocol")
-    if actual_version != BOT_ENGINE_REQUIRED_VERSION:
-        raise RuntimeError("BOT Render version mismatch: connector requires BOT %s, Render reports %s" %
-                           (BOT_ENGINE_REQUIRED_VERSION, actual_version or "unknown"))
+    schema = config.get("config_schema", config.get("version"))
     if actual_protocol != BOT_ENGINE_PROTOCOL_REQUIRED:
-        raise RuntimeError("BOT Render connector protocol mismatch: expected %s, received %s" %
+        raise RuntimeError("BOT connector protocol is incompatible: expected %s, received %s" %
                            (BOT_ENGINE_PROTOCOL_REQUIRED, actual_protocol))
+    if schema != BACKEND_CONFIG_SCHEMA_REQUIRED:
+        raise RuntimeError("BOT engine config schema is incompatible: expected %s, received %s" %
+                           (BACKEND_CONFIG_SCHEMA_REQUIRED, schema))
+    capabilities = config.get("capabilities")
+    # Older protocol-1 servers did not publish a capability list. They remain
+    # compatible through the protocol/schema contract and their established
+    # routes. When a list is advertised, reject only missing required features.
+    if capabilities is not None:
+        if not isinstance(capabilities, (list, tuple)):
+            raise RuntimeError("BOT engine capabilities must be a list when supplied")
+        missing = sorted(REQUIRED_BACKEND_CAPABILITIES.difference(str(x) for x in capabilities))
+        if missing:
+            raise RuntimeError("BOT backend is missing required connector capabilities: %s" % ", ".join(missing))
+    fingerprint = str(config.get("hash", ""))
+    if not re.fullmatch(r"[a-fA-F0-9]{16,64}", fingerprint):
+        raise RuntimeError("BOT engine config fingerprint is missing or invalid")
     return True
 
 def make_broker():
@@ -1373,8 +1411,8 @@ class Connector:
             cmd += ["--terminal", terminal]
         env = os.environ.copy()
         env["GS_DATA_DIR"] = adir
-        # Every isolated account process must load the exact same pinned BOT engine
-        # selected by the coordinator; do not make child workers guess or re-download
+        # Every isolated account process must load the same protocol-compatible BOT
+        # engine selected by the coordinator; do not make child workers re-download
         # a potentially different main-branch revision.
         env["GS_BOT_ENGINE_PATH"] = _BOT_ENGINE_PATH
         if terminal:
@@ -1487,8 +1525,8 @@ class Connector:
                 validate_backend_contract(cfg)
                 self.engine_cfg = cfg
                 self.set_runtime(stage="engine_ready", stage_detail="BOT API and engine compatibility verified", last_error=None)
-                log.info("BOT API contract verified: BOT %s / protocol %s", BOT_ENGINE_REQUIRED_VERSION,
-                         BOT_ENGINE_PROTOCOL_REQUIRED)
+                log.info("BOT API capability contract verified: server BOT %s / protocol %s / schema %s",
+                         cfg.get("bot_version"), BOT_ENGINE_PROTOCOL_REQUIRED, BACKEND_CONFIG_SCHEMA_REQUIRED)
                 break
             except ApiError as e:
                 message = _safe_diagnostic("BOT/Render returned HTTP %s: %s" % (e.status, e))
@@ -1870,44 +1908,48 @@ def provision_mt5():
     return found
 
 def startup(install):
+    """Register this connector for the current Windows user without elevation.
+
+    MT5's Python API needs the interactive user's Windows session. The current-user Run key is
+    therefore preferable to an elevated machine-wide service or a scheduled task
+    that can fail under standard-user permissions.
+    """
     if platform.system() != "Windows":
-        raise RuntimeError("Windows scheduled startup is available only on Windows")
-    py = sys.executable
-    if py.lower().endswith("python.exe") and os.path.exists(py[:-10] + "pythonw.exe"):
-        py = py[:-10] + "pythonw.exe"                  # no console window at logon
-    if getattr(sys, "frozen", False):
-        exe = '"%s" desktop' % py
-    else:
-        exe = '"%s" "%s" desktop' % (py, os.path.abspath(__file__))
-    cmd = ["schtasks", "/Create", "/SC", "ONLOGON", "/TN", "GoldScalperAI", "/TR", exe, "/RL", "LIMITED", "/F"] if install else \
-          ["schtasks", "/Delete", "/TN", "GoldScalperAI", "/F"]
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    result = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags)
-    output = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
-    if result.returncode != 0:
-        if not install and any(x in output.lower() for x in ("cannot find", "does not exist", "no tasks")):
-            return True
-        raise RuntimeError("Windows startup task %s failed: %s" % ("registration" if install else "removal", output or result.returncode))
+        raise RuntimeError("Windows user startup is available only on Windows")
+    import winreg
+    run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    value_name = "GoldScalperAI"
     if install:
-        # Task Scheduler can restart the connector after an unexpected process exit.
-        # ONLOGON is intentional: MT5's desktop/API session must run in the signed-in
-        # user's session. The task is not a pre-login Windows service.
-        ps = ("$s=New-ScheduledTaskSettingsSet -StartWhenAvailable "
-              "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
-              "-ExecutionTimeLimit ([TimeSpan]::Zero) "
-              "-MultipleInstances IgnoreNew -RestartCount 999 "
-              "-RestartInterval (New-TimeSpan -Minutes 1); "
-              "Set-ScheduledTask -TaskName 'GoldScalperAI' -Settings $s | Out-Null; "
-              "$t=Get-ScheduledTask -TaskName 'GoldScalperAI'; "
-              "if ($null -eq $t) { exit 2 }")
-        repair = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                                capture_output=True, text=True, timeout=30, creationflags=flags)
-        if repair.returncode != 0:
-            detail = ((repair.stdout or "") + " " + (repair.stderr or "")).strip()
-            raise RuntimeError("startup task exists but automatic crash-restart policy could not be verified: " + (detail or str(repair.returncode)))
-        log.info("Windows startup task registered with automatic restart-on-failure")
+        if getattr(sys, "frozen", False):
+            command = subprocess.list2cmdline([sys.executable, "desktop"])
+        else:
+            py = sys.executable
+            if py.lower().endswith("python.exe"):
+                candidate = py[:-10] + "pythonw.exe"
+                if os.path.exists(candidate):
+                    py = candidate
+            command = subprocess.list2cmdline([py, os.path.abspath(__file__), "desktop"])
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+        log.info("Windows current-user startup registration verified (no administrator permission required)")
     else:
-        log.info("Windows startup task removed")
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
+                try:
+                    winreg.DeleteValue(key, value_name)
+                except FileNotFoundError:
+                    pass
+        except FileNotFoundError:
+            pass
+        # Clean up a legacy per-user scheduled task if one exists. Failure to
+        # remove a legacy task must not prevent normal uninstall or startup.
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(["schtasks", "/Delete", "/TN", "GoldScalperAI", "/F"],
+                           capture_output=True, text=True, timeout=10, creationflags=flags)
+        except Exception:
+            pass
+        log.info("Windows current-user startup registration removed")
     return True
 
 
@@ -2274,17 +2316,30 @@ def selftest():
     check("live bridge constants are bound from the BOT engine", MAGIC == _bot_engine.MAGIC and POLL_DELAY == _bot_engine.POLL_DELAY and HEARTBEAT_SECONDS >= 1.0)
     check("startup diagnostics redact secrets and remain available before GUI startup",
           "[REDACTED]" in _safe_diagnostic("token=private-value") and callable(_startup_error_dialog))
-    check("BOT engine source matches its pinned release hash",
+    check("BOT engine source is accepted by protocol rather than exact version/hash",
           _valid_engine_source(open(_BOT_ENGINE_PATH, "r", encoding="utf-8").read(), _BOT_ENGINE_PATH))
-    check("Render BOT API version and connector protocol are strictly matched",
-          validate_backend_contract({"bot_version": BOT_ENGINE_REQUIRED_VERSION,
-                                     "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED}))
+    _contract_good = {"bot_version": "5.8.4", "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED,
+                      "config_schema": BACKEND_CONFIG_SCHEMA_REQUIRED,
+                      "capabilities": sorted(REQUIRED_BACKEND_CAPABILITIES), "hash": "0123456789abcdef"}
+    check("different BOT release accepted by protocol and capability contract",
+          validate_backend_contract(_contract_good))
+    _legacy_contract = {"bot_version": "5.9.0", "version": 1,
+                       "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED,
+                       "hash": "0123456789abcdef"}
+    check("legacy protocol-1 BOT without optional capability list remains compatible",
+          validate_backend_contract(_legacy_contract))
     _contract_rejected = False
     try:
-        validate_backend_contract({"bot_version": "5.7.0", "connector_engine_protocol": 1})
+        validate_backend_contract(dict(_contract_good, capabilities=["worker_register_v1"]))
     except RuntimeError:
         _contract_rejected = True
-    check("stale Render BOT deployment is rejected before account execution", _contract_rejected)
+    check("backend missing required capability is rejected safely", _contract_rejected)
+    _protocol_rejected = False
+    try:
+        validate_backend_contract(dict(_contract_good, connector_engine_protocol=99))
+    except RuntimeError:
+        _protocol_rejected = True
+    check("breaking connector protocol is rejected safely", _protocol_rejected)
     check("confidence-aware equity tiers", original_equity_tier(3.99, 7) == (0.01, 2) and original_equity_tier(4, 6) == (0.01, 3) and original_equity_tier(249.99, 6) == (0.06, 12) and original_equity_tier(250, 6) == (0.10, 14))
     _identity_creds = {"login": "123456", "server": "Broker-Live"}
     _identity_good = {"login": "123456", "server": "broker-live", "mode": "live", "connected": True, "trade_allowed": True}
