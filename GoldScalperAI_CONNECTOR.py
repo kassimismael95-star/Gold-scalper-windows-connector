@@ -15,7 +15,7 @@ WINDOWS USE (64-bit Windows, Python 3.9+ installed once):
   3. The dashboard reports Render registration/heartbeat, MT5 terminal, account workers and diagnostics.
      Use Run in background to hide the dashboard while the bridge keeps running; reopen it
      from the Gold Scalper AI notification-area icon.
-  The connector installs missing Python packages, finds or installs official MT5, registers this PC
+  The connector installs its missing Python dependencies, detects an existing official MT5 terminal (it does not install MT5), registers this PC
   directly with the BOT Render API (no enrollment key), and registers itself to start at Windows logon.
   Broker account credentials are retrieved securely from the BOT when the WEB account is assigned.
 Other commands: status | install-startup | uninstall-startup | selftest
@@ -26,9 +26,9 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.8.8"
-BOT_ENGINE_REQUIRED_VERSION = "5.8.4"
-BOT_ENGINE_REQUIRED_SHA256 = "1b70eeb26505a19c2eb921f23c0699aa9c1e3337ba2dfe04a882cff1947324a3"
+VERSION = "5.8.9"
+BOT_ENGINE_REQUIRED_VERSION = "5.8.9"
+BOT_ENGINE_REQUIRED_SHA256 = "9de85c27facdf3b765bb3e8fe6bd1725365c09fdc4d26677acb5b6a78a734fff"
 BOT_ENGINE_PROTOCOL_REQUIRED = 1
 BOT_ENGINE_SOURCE_URL = os.environ.get(
     "GS_BOT_ENGINE_URL",
@@ -36,7 +36,7 @@ BOT_ENGINE_SOURCE_URL = os.environ.get(
 ).strip()
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
-AUTO_INSTALL_MT5 = True
+AUTO_INSTALL_MT5 = False  # The connector must use an already-installed MT5 terminal; it never installs a second MT5 product.
 MT5_SETUP_URL = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
 
 # =============================================================================
@@ -257,6 +257,31 @@ class UnknownOutcome(Exception):
 # =============================================================================
 # SECTION 3 - broker adapters (MT5 for real, Sim for self-test)
 # =============================================================================
+def _hide_windows_for_process(pid):
+    """Hide the connector-owned portable MT5 window without stopping its terminal process."""
+    if platform.system() != "Windows" or not pid:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        hidden = []
+        def visit(hwnd, _):
+            try:
+                process_id = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+                if int(process_id.value) == int(pid) and user32.IsWindowVisible(hwnd):
+                    user32.ShowWindow(hwnd, 0)  # SW_HIDE; terminal remains running for Python API calls.
+                    hidden.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+        callback = callback_type(visit)
+        user32.EnumWindows(callback, 0)
+        return bool(hidden)
+    except Exception:
+        return False
+
+
 class MT5Broker:
     DONE = (10009, 10008, 10010)
     def __init__(self, path=None):
@@ -273,11 +298,17 @@ class MT5Broker:
         if self.path and os.environ.get("GS_MT5_PORTABLE") == "1":
             try:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system() == "Windows" else 0
+                startupinfo = None
+                if platform.system() == "Windows":
+                    startupinfo = subprocess.STARTUPINFO()
+                    startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+                    startupinfo.wShowWindow = 0  # SW_HIDE
                 self.terminal_process = subprocess.Popen(
                     [self.path, "/portable"], stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, creationflags=flags,
+                    stderr=subprocess.DEVNULL, creationflags=flags, startupinfo=startupinfo,
                 )
                 time.sleep(float(os.environ.get("GS_MT5_START_DELAY", "4")))
+                _hide_windows_for_process(self.terminal_process.pid)
             except Exception as e:
                 log.warning("could not prelaunch isolated MT5 terminal: %s", e)
         kw = dict(login=int(login), password=password, server=server, timeout=60000)
@@ -292,6 +323,8 @@ class MT5Broker:
             initialized = self.mt5.initialize(**kw)
         if not initialized:
             raise ConnectionError("mt5.initialize failed: %s" % (self.mt5.last_error(),))
+        if self.terminal_process and self.terminal_process.poll() is None:
+            _hide_windows_for_process(self.terminal_process.pid)
         self.assert_assigned_identity()
     def assert_assigned_identity(self):
         if not self.expected_credentials or self.expected_mode not in ("demo", "live"):
@@ -540,7 +573,7 @@ def _valid_engine_source(source, origin):
     normalized = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     digest = hashlib.sha256(normalized).hexdigest()
     if digest != BOT_ENGINE_REQUIRED_SHA256:
-        raise RuntimeError("BOT engine integrity hash mismatch at %s: expected the paired 5.8.4 release" % origin)
+        raise RuntimeError("BOT engine integrity hash mismatch at %s: expected the paired 5.8.9 release" % origin)
     return True
 
 def _download_compatible_engine():
@@ -881,6 +914,7 @@ class Connector:
         self.client, self.runner, self.engine_cfg = None, None, None
         self.runners = {}
         self.server_time, self.missing, self.stop_evt = None, 0, threading.Event()
+        self.process_started_at = time.time()
         self.handled = set(self.store.kv_get("handled_commands", []))
         self.runtime_lock = threading.RLock()
         self.runtime = {"stage": "created", "stage_detail": "Connector process created", "last_heartbeat": None,
@@ -991,7 +1025,7 @@ class Connector:
         except Exception as e:
             log.error("cannot create isolated MT5 terminal for %s: %s", account_id, e)
             raise RuntimeError("account-isolated MT5 terminal could not be prepared; refusing shared-terminal login")
-    def _heartbeat(self):
+    def _heartbeat(self, diagnostic_only=False):
         # Child account workers each run in a separate OS process because the MT5
         # package has process-global terminal state. Never renew a lease from a dead,
         # stale, or PID-mismatched status file.
@@ -1048,10 +1082,13 @@ class Connector:
         if not isinstance(r, dict) or "server_time" not in r:
             raise RuntimeError("BOT heartbeat endpoint returned an invalid acknowledgement")
         self.server_time = r["server_time"]
-        self.set_runtime(last_heartbeat=time.time(), last_heartbeat_latency_ms=heartbeat_latency_ms,
-                         stage="online", stage_detail="BOT/Render acknowledged this computer's heartbeat",
-                         last_error=None, queued_accounts=r.get("queued_accounts"), scheduler=r.get("scheduler"),
-                         assigned_accounts=len(r.get("assignments") or []))
+        if diagnostic_only:
+            self.set_runtime(last_heartbeat=time.time(), last_heartbeat_latency_ms=heartbeat_latency_ms)
+        else:
+            self.set_runtime(last_heartbeat=time.time(), last_heartbeat_latency_ms=heartbeat_latency_ms,
+                             stage="online", stage_detail="BOT/Render acknowledged this computer's heartbeat",
+                             last_error=None, queued_accounts=r.get("queued_accounts"), scheduler=r.get("scheduler"),
+                             assigned_accounts=len(r.get("assignments") or []))
         if account_ids:
             try: self.store.kv_set("heartbeat_event_cursor", (event_cursor + min(5, len(account_ids))) % len(account_ids))
             except Exception: pass
@@ -1064,7 +1101,7 @@ class Connector:
                 es.c.close()
             except Exception as e:
                 log.warning("could not acknowledge delivered events for account %s: %s", aid, e)
-        if self.engine_cfg is None or r.get("config_hash") != (self.engine_cfg or {}).get("hash"):
+        if not diagnostic_only and (self.engine_cfg is None or r.get("config_hash") != (self.engine_cfg or {}).get("hash")):
             refreshed_config = self.client.call("GET", "/api/v1/engine/config")
             validate_backend_contract(refreshed_config)
             self.engine_cfg = refreshed_config
@@ -1220,12 +1257,27 @@ class Connector:
         except Exception as exc:
             log.warning("could not collect account diagnostics: %s", _safe_diagnostic(exc))
         terminals = find_terminals()
-        api_ready = os.environ.get("GS_MT5_API_READY") != "0"
+        api_ready = os.environ.get("GS_MT5_API_READY") == "1"
+        if platform.system() != "Windows":
+            api_ready = os.environ.get("GS_MT5_API_READY") == "1"
         report = resource_report(self.dir, active)
-        report.update(dict(os=platform.platform(), python=sys.version.split()[0], hostname=socket.gethostname(),
-                           mt5_terminals=terminals, mt5_ready=bool(terminals) and api_ready,
+        runtime = self.runtime_snapshot()
+        if self.engine_cfg is None:
+            report["draining"] = True
+        report.update(dict(os=platform.platform(), os_release=platform.release(), architecture=platform.machine(),
+                           python=sys.version.split()[0], hostname=socket.gethostname(),
+                           installation_id=self.cfg.get("installation_id"), worker_id=self.cfg.get("worker_id"),
+                           connector_uptime_seconds=max(0, int(time.time() - self.process_started_at)),
+                           last_successful_heartbeat_at=runtime.get("last_heartbeat"),
+                           last_heartbeat_latency_ms=runtime.get("last_heartbeat_latency_ms"),
+                           connector_stage=runtime.get("stage", "unknown"),
+                           connector_stage_detail=runtime.get("stage_detail", "No connector status detail reported"),
+                           connector_last_error=runtime.get("last_error"),
+                           runtime_updated_at=runtime.get("updated_at"),
+                           mt5_terminals=terminals, mt5_terminal_count=len(terminals), mt5_ready=bool(terminals) and api_ready,
                            mt5_api_ready=api_ready, active_account_workers=active, strategy_gaps=strategy_gaps(), connector_version=VERSION,
                            account_issues=account_issues, connector_issue=self.store.kv_get("connector_issue"),
+                           computer_capacity_state=("FULL" if report.get("draining") else "AVAILABLE"),
                            connector_logs=self._collect_connector_logs(),
                            connector_logs_generated_at=time.time()))
         return report
@@ -1439,6 +1491,9 @@ class Connector:
                     "message":message, "occurred_at":time.time()})
                 self.set_runtime(stage="waiting_for_authorization" if e.status in (401,403) else "reconnecting",
                                  stage_detail=message, last_error=message)
+                if self.client is not None:
+                    try: self._heartbeat(diagnostic_only=True)
+                    except Exception as heartbeat_exc: log.debug("diagnostic heartbeat deferred: %s", _safe_diagnostic(heartbeat_exc))
                 log.warning("initial BOT connection not ready; retrying: %s", message)
                 self.stop_evt.wait(60 if e.status in (401,403) else backoff)
                 backoff = min(30, backoff * 2)
@@ -1448,6 +1503,9 @@ class Connector:
                     "message":message, "occurred_at":time.time()})
                 self.set_runtime(stage="waiting_for_internet", stage_detail="Waiting for internet/Render; automatic retry is active",
                                  last_error=message)
+                if self.client is not None:
+                    try: self._heartbeat(diagnostic_only=True)
+                    except Exception as heartbeat_exc: log.debug("diagnostic heartbeat deferred: %s", _safe_diagnostic(heartbeat_exc))
                 log.warning("initial BOT connection unavailable; retrying automatically: %s", message)
                 self.stop_evt.wait(backoff)
                 backoff = min(30, backoff * 2)
@@ -1646,6 +1704,38 @@ def _directory_size(path):
             except OSError: pass
     return total
 
+def _system_resource_metrics(root):
+    """Collect machine-level capacity metrics for Render placement and owner visibility."""
+    metrics = {}
+    try:
+        du = shutil.disk_usage(root)
+        metrics.update(free_disk_bytes=int(du.free), total_disk_bytes=int(du.total),
+                       used_disk_bytes=int(du.total - du.free),
+                       disk_free_percent=round((du.free / du.total) * 100.0, 2) if du.total else None)
+    except Exception:
+        metrics.update(free_disk_bytes=0, total_disk_bytes=0, used_disk_bytes=0, disk_free_percent=None)
+    avail_ram, total_ram = _available_memory_bytes()
+    metrics.update(available_ram_bytes=avail_ram, total_ram_bytes=total_ram,
+                   used_ram_bytes=(max(0, total_ram - avail_ram) if avail_ram is not None and total_ram is not None else None),
+                   ram_free_percent=(round(avail_ram / total_ram * 100.0, 2) if avail_ram is not None and total_ram else None))
+    metrics.update(cpu_cores=max(1, os.cpu_count() or 1), cpu_percent=None, memory_percent=None)
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        metrics["memory_percent"] = float(vm.percent)
+        metrics["available_ram_bytes"] = int(vm.available)
+        metrics["total_ram_bytes"] = int(vm.total)
+        metrics["used_ram_bytes"] = int(vm.total - vm.available)
+        metrics["ram_free_percent"] = round((vm.available / vm.total) * 100.0, 2) if vm.total else None
+        metrics["cpu_percent"] = float(psutil.cpu_percent(interval=0.05))
+    except Exception:
+        pass
+    try:
+        metrics["system_drive"] = os.path.splitdrive(os.path.abspath(root))[0] or None
+    except Exception:
+        metrics["system_drive"] = None
+    return metrics
+
 def resource_report(root, active_accounts=0):
     """Estimate safe concurrent MT5 account capacity from measured local resources.
 
@@ -1653,12 +1743,12 @@ def resource_report(root, active_accounts=0):
     Operators can set GS_MAX_ACCOUNTS as an additional ceiling; its default is unlimited.
     """
     active_accounts = max(0, int(active_accounts or 0))
-    try:
-        du = shutil.disk_usage(root); free_disk = int(du.free); total_disk = int(du.total)
-    except Exception:
-        free_disk = total_disk = 0
-    avail_ram, total_ram = _available_memory_bytes()
-    cores = max(1, os.cpu_count() or 1)
+    system = _system_resource_metrics(root)
+    free_disk = int(system.get("free_disk_bytes") or 0)
+    total_disk = int(system.get("total_disk_bytes") or 0)
+    avail_ram = system.get("available_ram_bytes")
+    total_ram = system.get("total_ram_bytes")
+    cores = int(system.get("cpu_cores") or max(1, os.cpu_count() or 1))
     reserve_disk = int(float(os.environ.get("GS_DISK_RESERVE_GB", "3")) * (1024 ** 3))
     reserve_ram = int(float(os.environ.get("GS_RAM_RESERVE_GB", "2")) * (1024 ** 3))
     ram_per_account = int(float(os.environ.get("GS_RAM_PER_ACCOUNT_GB", "0.45")) * (1024 ** 3))
@@ -1671,13 +1761,10 @@ def resource_report(root, active_accounts=0):
     # Two isolated terminal workers per logical core is a starting estimate; high CPU
     # utilization reduces new placements when psutil happens to be installed.
     cpu_slots = max(1, cores * 2)
-    cpu_percent = None
-    try:
-        import psutil
-        cpu_percent = float(psutil.cpu_percent(interval=0.05))
+    cpu_percent = system.get("cpu_percent")
+    if cpu_percent is not None:
         if cpu_percent >= 90: cpu_slots = 0
         elif cpu_percent >= 80: cpu_slots = max(0, cpu_slots // 2)
-    except Exception: pass
     resource_slots = min(int(disk_slots), int(ram_slots), int(cpu_slots))
     if platform.system() == "Windows" and (terminal is None or os.environ.get("GS_MT5_API_READY") == "0"):
         # Never accept new customer assignments without both terminal and Python bridge.
@@ -1692,7 +1779,10 @@ def resource_report(root, active_accounts=0):
     draining = effective_capacity <= active_accounts or (platform.system() == "Windows" and
                 (terminal is None or os.environ.get("GS_MT5_API_READY") == "0"))
     return {"free_disk_bytes": free_disk, "total_disk_bytes": total_disk,
+            "used_disk_bytes": system.get("used_disk_bytes"), "disk_free_percent": system.get("disk_free_percent"),
             "available_ram_bytes": avail_ram, "total_ram_bytes": total_ram,
+            "used_ram_bytes": system.get("used_ram_bytes"), "ram_free_percent": system.get("ram_free_percent"),
+            "memory_percent": system.get("memory_percent"), "system_drive": system.get("system_drive"),
             "cpu_cores": cores, "cpu_percent": cpu_percent,
             "terminal_directory_bytes": terminal_bytes, "estimated_disk_slots": int(disk_slots),
             "estimated_ram_slots": int(ram_slots), "estimated_cpu_slots": int(cpu_slots),
@@ -1792,7 +1882,26 @@ def startup(install):
         if not install and any(x in output.lower() for x in ("cannot find", "does not exist", "no tasks")):
             return True
         raise RuntimeError("Windows startup task %s failed: %s" % ("registration" if install else "removal", output or result.returncode))
-    log.info("Windows startup task %s", "registered" if install else "removed")
+    if install:
+        # Task Scheduler can restart the connector after an unexpected process exit.
+        # ONLOGON is intentional: MT5's desktop/API session must run in the signed-in
+        # user's session. The task is not a pre-login Windows service.
+        ps = ("$s=New-ScheduledTaskSettingsSet -StartWhenAvailable "
+              "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+              "-ExecutionTimeLimit ([TimeSpan]::Zero) "
+              "-MultipleInstances IgnoreNew -RestartCount 999 "
+              "-RestartInterval (New-TimeSpan -Minutes 1); "
+              "Set-ScheduledTask -TaskName 'GoldScalperAI' -Settings $s | Out-Null; "
+              "$t=Get-ScheduledTask -TaskName 'GoldScalperAI'; "
+              "if ($null -eq $t) { exit 2 }")
+        repair = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                                capture_output=True, text=True, timeout=30, creationflags=flags)
+        if repair.returncode != 0:
+            detail = ((repair.stdout or "") + " " + (repair.stderr or "")).strip()
+            raise RuntimeError("startup task exists but automatic crash-restart policy could not be verified: " + (detail or str(repair.returncode)))
+        log.info("Windows startup task registered with automatic restart-on-failure")
+    else:
+        log.info("Windows startup task removed")
     return True
 
 
@@ -1894,12 +2003,24 @@ def desktop_app():
         c.set_runtime(stage="waiting_for_internet", stage_detail="Registration pending; connector will retry automatically")
 
     def run_core():
-        try:
-            c.run()
-        except BaseException as exc:
-            message = _safe_diagnostic(exc)
-            c.set_runtime(stage="fatal_error", stage_detail=message, last_error=message)
-            log.exception("connector core terminated unexpectedly")
+        # The desktop shell must not remain visibly open while its actual connector
+        # supervisor has died. Restart the core in-process with backoff; the Windows
+        # scheduled task separately restarts the whole app if the process itself exits.
+        restart_delay = 2
+        while not c.stop_evt.is_set():
+            try:
+                c.run()
+                if c.stop_evt.is_set():
+                    break
+                message = "Connector supervisor returned unexpectedly; automatic recovery is restarting it."
+                c.set_runtime(stage="recovering", stage_detail=message, last_error=message)
+                log.error(message)
+            except BaseException as exc:
+                message = _safe_diagnostic(exc)
+                c.set_runtime(stage="recovering", stage_detail="Connector supervisor crashed; automatic recovery is restarting it.", last_error=message)
+                log.exception("connector core terminated unexpectedly; restarting")
+            c.stop_evt.wait(restart_delay)
+            restart_delay = min(30, restart_delay * 2)
 
     runner = threading.Thread(target=run_core, name="GoldScalperAI-Core", daemon=False)
     runner.start()
