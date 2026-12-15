@@ -26,9 +26,9 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.8.9"
-BOT_ENGINE_REQUIRED_VERSION = "5.8.9"
-BOT_ENGINE_REQUIRED_SHA256 = "9de85c27facdf3b765bb3e8fe6bd1725365c09fdc4d26677acb5b6a78a734fff"
+VERSION = "5.9.0"
+BOT_ENGINE_REQUIRED_VERSION = "5.9.0"
+BOT_ENGINE_REQUIRED_SHA256 = "b2725a0e8aa0e9861d7f39347c824afa67a297ff82eb6ced65de1ce17d5ebb54"
 BOT_ENGINE_PROTOCOL_REQUIRED = 1
 BOT_ENGINE_SOURCE_URL = os.environ.get(
     "GS_BOT_ENGINE_URL",
@@ -573,7 +573,7 @@ def _valid_engine_source(source, origin):
     normalized = source.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     digest = hashlib.sha256(normalized).hexdigest()
     if digest != BOT_ENGINE_REQUIRED_SHA256:
-        raise RuntimeError("BOT engine integrity hash mismatch at %s: expected the paired 5.8.9 release" % origin)
+        raise RuntimeError("BOT engine integrity hash mismatch at %s: expected the paired 5.9.0 release" % origin)
     return True
 
 def _download_compatible_engine():
@@ -810,6 +810,7 @@ class AccountRunner(threading.Thread):
         backoff = 2
         while not self.stop_evt.is_set():
             broker = None
+            eng = None
             try:
                 creds = self.conn.client.call("POST", "/api/v1/workers/accounts/%s/credentials" % self.a["account_id"], {})
                 Redactor.secrets.add(creds["password"])
@@ -847,6 +848,11 @@ class AccountRunner(threading.Thread):
                 self.stop_evt.wait(min(60, backoff) + 0.5 * (hash(time.time()) % 3))
                 backoff = min(60, backoff * 2)
             finally:
+                if eng:
+                    try:
+                        eng.stop()
+                    except Exception:
+                        log.exception("could not stop account position-manager worker cleanly")
                 if broker:
                     try:
                         broker.shutdown()
@@ -2256,6 +2262,8 @@ def desktop_app():
 # SECTION 8 - self-test (simulated broker; the strategy slots are stubbed ONLY here)
 # =============================================================================
 def selftest():
+    # Deterministic test mode: production uses the asynchronous manager by default.
+    _bot_engine.SUP_DEFAULTS["async_management"] = False
     global original_raw_score, original_confidence, original_dynamic_sl_tp, original_lot_for_entry, original_add_position_ok, _TIERS
     import tempfile
     os.environ["GS_ALLOW_INSECURE_STORE"] = "1"
