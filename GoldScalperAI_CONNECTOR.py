@@ -38,10 +38,10 @@ REQUIRED_BACKEND_CAPABILITIES = frozenset({
     "account_assignment_v1", "account_telemetry_v1", "position_events_v1",
     "worker_lease_v1",
 })
-BOT_ENGINE_SOURCE_URL = os.environ.get(
-    "GS_BOT_ENGINE_URL",
-    "https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/main/GoldScalperAI_BOT.py",
-).strip()
+# Runtime fallback is deliberately opt-in. The installer bundles the paired BOT
+# engine; silently falling back to a moving main-branch URL can load stale code.
+# Set GS_BOT_ENGINE_URL only when operating an unbundled/source installation.
+BOT_ENGINE_SOURCE_URL = os.environ.get("GS_BOT_ENGINE_URL", "").strip()
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = False  # The connector must use an already-installed MT5 terminal; it never installs a second MT5 product.
@@ -581,10 +581,25 @@ def _valid_engine_source(source, origin):
     # after import, before any account worker can start.
     return True
 
+def _is_immutable_engine_url(url):
+    return bool(re.fullmatch(
+        r"https://raw\.githubusercontent\.com/[^/]+/[^/]+/[0-9a-fA-F]{40}/GoldScalperAI_BOT\.py",
+        str(url or "").strip(),
+    ))
+
 def _download_compatible_engine():
     import urllib.request as _urlrequest
-    if not BOT_ENGINE_SOURCE_URL.startswith("https://"):
-        raise RuntimeError("BOT engine source URL must use HTTPS")
+    if not BOT_ENGINE_SOURCE_URL:
+        raise RuntimeError(
+            "No bundled BOT engine was found and GS_BOT_ENGINE_URL is not configured. "
+            "Install the official paired Windows installer, or configure GS_BOT_ENGINE_URL "
+            "to an immutable raw GitHub URL pinned to the intended 40-character BOT commit."
+        )
+    if not _is_immutable_engine_url(BOT_ENGINE_SOURCE_URL):
+        raise RuntimeError(
+            "BOT engine source URL must be an immutable raw.githubusercontent.com URL "
+            "pinned to a 40-character commit SHA and ending in /GoldScalperAI_BOT.py"
+        )
     request = _urlrequest.Request(BOT_ENGINE_SOURCE_URL, headers={
         "User-Agent": "GoldScalperAI-Connector/" + VERSION,
         "Accept": "text/plain, application/octet-stream",
@@ -626,15 +641,16 @@ for _candidate in _engine_candidates:
         break
     except Exception as _exc:
         _engine_errors.append("%s: %s" % (_candidate, _safe_diagnostic(_exc, 300)))
-if not _BOT_ENGINE_PATH and not _engine_override:
+if not _BOT_ENGINE_PATH and not _engine_override and BOT_ENGINE_SOURCE_URL:
     try:
         _BOT_ENGINE_PATH = _download_compatible_engine()
     except Exception as _exc:
         _engine_errors.append("GitHub engine download: %s" % _safe_diagnostic(_exc, 500))
 if not _BOT_ENGINE_PATH:
     _message = ("A compatible BOT engine was not found. BOT and CONNECTOR are separate projects; "
-                "the connector tried the local engine and the BOT GitHub repository. "
-                "The BOT repository must contain GoldScalperAI_BOT.py using connector protocol %s "
+                "the connector checked its bundled and persistent local engine locations. "
+                "Remote fallback is disabled unless GS_BOT_ENGINE_URL is explicitly configured. "
+                "The BOT engine must contain GoldScalperAI_BOT.py using connector protocol %s "
                 "and the required engine API. Release labels are not used as compatibility gates. "
                 "Details: %s" %
                 (BOT_ENGINE_PROTOCOL_REQUIRED, " | ".join(_engine_errors)))
@@ -2316,9 +2332,13 @@ def selftest():
     check("live bridge constants are bound from the BOT engine", MAGIC == _bot_engine.MAGIC and POLL_DELAY == _bot_engine.POLL_DELAY and HEARTBEAT_SECONDS >= 1.0)
     check("startup diagnostics redact secrets and remain available before GUI startup",
           "[REDACTED]" in _safe_diagnostic("token=private-value") and callable(_startup_error_dialog))
+    check("remote BOT fallback is opt-in and requires an immutable commit URL",
+          not BOT_ENGINE_SOURCE_URL or _is_immutable_engine_url(BOT_ENGINE_SOURCE_URL))
+    check("moving BOT main-branch URLs are rejected for fallback",
+          not _is_immutable_engine_url("https://raw.githubusercontent.com/example/repo/main/GoldScalperAI_BOT.py"))
     check("BOT engine source is accepted by protocol rather than exact version/hash",
           _valid_engine_source(open(_BOT_ENGINE_PATH, "r", encoding="utf-8").read(), _BOT_ENGINE_PATH))
-    _contract_good = {"bot_version": "5.8.4", "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED,
+    _contract_good = {"bot_version": "5.9.1", "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED,
                       "config_schema": BACKEND_CONFIG_SCHEMA_REQUIRED,
                       "capabilities": sorted(REQUIRED_BACKEND_CAPABILITIES), "hash": "0123456789abcdef"}
     check("different BOT release accepted by protocol and capability contract",
@@ -2424,6 +2444,7 @@ def selftest():
     _delay_before = os.environ.get("GS_MT5_START_DELAY")
     _original_popen = subprocess.Popen
     class _FakeTerminalProcess:
+        pid = 12345
         def poll(self): return 0
     subprocess.Popen = lambda *args, **kwargs: _FakeTerminalProcess()
     os.environ["GS_MT5_PORTABLE"] = "1"
