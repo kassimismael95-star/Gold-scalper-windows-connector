@@ -26,7 +26,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.9.2"
+VERSION = "5.9.3"
 # Release labels are diagnostic only. Runtime compatibility is determined by the
 # stable connector protocol, config schema, and required engine API.
 BOT_ENGINE_PROTOCOL_REQUIRED = 1
@@ -1877,8 +1877,16 @@ def resource_report(root, active_accounts=0):
     total_ram = system.get("total_ram_bytes")
     cores = int(system.get("cpu_cores") or max(1, os.cpu_count() or 1))
     reserve_disk = int(float(os.environ.get("GS_DISK_RESERVE_GB", "3")) * (1024 ** 3))
-    reserve_ram = int(float(os.environ.get("GS_RAM_RESERVE_GB", "2")) * (1024 ** 3))
-    ram_per_account = int(float(os.environ.get("GS_RAM_PER_ACCOUNT_GB", "0.45")) * (1024 ** 3))
+    # Low-memory admission policy: keep at least 512 MiB free for Windows and
+    # broker/runtime overhead by default. This is a reserve, not a claim that
+    # an entire Windows+MT5 installation can operate in 512 MiB total RAM.
+    # Operators may raise (never silently lower) this reserve via GS_RAM_RESERVE_GB.
+    reserve_ram_gb = max(0.5, float(os.environ.get("GS_RAM_RESERVE_GB", "0.5")))
+    reserve_ram = int(reserve_ram_gb * (1024 ** 3))
+    # The initial estimate is intentionally conservative for a single isolated
+    # terminal worker. Actual headroom is re-measured on every capacity report.
+    ram_per_account_gb = max(0.45, float(os.environ.get("GS_RAM_PER_ACCOUNT_GB", "0.45")))
+    ram_per_account = int(ram_per_account_gb * (1024 ** 3))
     terminal = (find_terminals() or [None])[0]
     terminal_bytes = _directory_size(os.path.dirname(terminal)) if terminal else 0
     # A missing/unknown terminal size uses a conservative minimum estimate.
@@ -1889,6 +1897,10 @@ def resource_report(root, active_accounts=0):
     # utilization reduces new placements when psutil happens to be installed.
     cpu_slots = max(1, cores * 2)
     cpu_percent = system.get("cpu_percent")
+    if avail_ram is not None and avail_ram < int(2 * (1024 ** 3)):
+        # Low-RAM machines may run one isolated account at a time only.
+        # Existing workers remain active; this only limits new placements.
+        cpu_slots = min(cpu_slots, 1)
     if cpu_percent is not None:
         if cpu_percent >= 90: cpu_slots = 0
         elif cpu_percent >= 80: cpu_slots = max(0, cpu_slots // 2)
@@ -1915,7 +1927,8 @@ def resource_report(root, active_accounts=0):
             "estimated_ram_slots": int(ram_slots), "estimated_cpu_slots": int(cpu_slots),
             "active_account_workers": active_accounts, "effective_capacity": int(effective_capacity),
             "available_account_slots": max(0, int(effective_capacity) - active_accounts),
-            "draining": bool(draining), "resource_policy": "measured-headroom-v1"}
+            "draining": bool(draining), "resource_policy": "lowram-adaptive-v2",
+            "ram_reserve_bytes": reserve_ram, "ram_per_account_estimate_bytes": ram_per_account}
 
 def find_terminals():
     """Find MT5 in common broker, MetaQuotes, Program Files and explicit locations."""
@@ -2460,6 +2473,7 @@ def desktop_app():
 # SECTION 8 - self-test (simulated broker; the strategy slots are stubbed ONLY here)
 # =============================================================================
 def selftest():
+    global _system_resource_metrics, find_terminals
     # Deterministic test mode: production uses the asynchronous manager by default.
     _bot_engine.SUP_DEFAULTS["async_management"] = False
     global original_raw_score, original_confidence, original_dynamic_sl_tp, original_lot_for_entry, original_add_position_ok, _TIERS
@@ -2788,6 +2802,35 @@ def selftest():
     _coord.store.c.close()
     if _old_data is None: os.environ.pop("GS_DATA_DIR", None)
     else: os.environ["GS_DATA_DIR"] = _old_data
+    # Low-RAM policy: 1.2 GiB available admits one account with a 512 MiB reserve;
+    # less than the reserve admits none, while already-running workers are retained.
+    _old_metrics_fn = _system_resource_metrics
+    _old_find_fn = find_terminals
+    _old_reserve = os.environ.get("GS_RAM_RESERVE_GB")
+    _old_per_account = os.environ.get("GS_RAM_PER_ACCOUNT_GB")
+    _old_disk_reserve = os.environ.get("GS_DISK_RESERVE_GB")
+    _old_disk_per = os.environ.get("GS_DISK_PER_ACCOUNT_GB")
+    _old_ready = os.environ.get("GS_MT5_API_READY")
+    try:
+        os.environ["GS_RAM_RESERVE_GB"] = "0.5"
+        os.environ["GS_RAM_PER_ACCOUNT_GB"] = "0.45"
+        os.environ["GS_DISK_RESERVE_GB"] = "0.1"
+        os.environ["GS_DISK_PER_ACCOUNT_GB"] = "0.1"
+        os.environ["GS_MT5_API_READY"] = "1"
+        _system_resource_metrics = lambda root: {"free_disk_bytes": 10 * 1024**3, "total_disk_bytes": 20 * 1024**3, "used_disk_bytes": 10 * 1024**3, "available_ram_bytes": int(1.2 * 1024**3), "total_ram_bytes": 8 * 1024**3, "used_ram_bytes": int(6.8 * 1024**3), "ram_free_percent": 15.0, "memory_percent": 85.0, "cpu_cores": 8, "cpu_percent": 10.0}
+        find_terminals = lambda: [None]
+        _lowram = resource_report(tempfile.mkdtemp(), 0)
+        check("low-RAM host with 1.2 GiB available can admit one isolated demo worker", _lowram["effective_capacity"] == 1 and _lowram["available_account_slots"] == 1 and not _lowram["draining"])
+        _system_resource_metrics = lambda root: {"free_disk_bytes": 10 * 1024**3, "total_disk_bytes": 20 * 1024**3, "available_ram_bytes": int(0.4 * 1024**3), "total_ram_bytes": 8 * 1024**3, "cpu_cores": 8, "cpu_percent": 10.0}
+        _too_low = resource_report(tempfile.mkdtemp(), 0)
+        check("host below the 512 MiB reserve admits no new worker", _too_low["effective_capacity"] == 0 and _too_low["draining"])
+        _existing = resource_report(tempfile.mkdtemp(), 1)
+        check("low-RAM pressure never discards existing worker capacity", _existing["effective_capacity"] == 1 and _existing["available_account_slots"] == 0)
+    finally:
+        _system_resource_metrics = _old_metrics_fn; find_terminals = _old_find_fn
+        for _key, _value in (("GS_RAM_RESERVE_GB", _old_reserve), ("GS_RAM_PER_ACCOUNT_GB", _old_per_account), ("GS_DISK_RESERVE_GB", _old_disk_reserve), ("GS_DISK_PER_ACCOUNT_GB", _old_disk_per), ("GS_MT5_API_READY", _old_ready)):
+            if _value is None: os.environ.pop(_key, None)
+            else: os.environ[_key] = _value
     # Resource-based capacity must not use the former fixed 12-account ceiling.
     _old_cap = os.environ.get("GS_MAX_ACCOUNTS")
     os.environ.pop("GS_MAX_ACCOUNTS", None)
