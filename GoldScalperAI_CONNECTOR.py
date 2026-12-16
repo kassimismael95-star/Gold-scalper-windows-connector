@@ -26,7 +26,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.9.3"
+VERSION = "5.9.4"
 # Release labels are diagnostic only. Runtime compatibility is determined by the
 # stable connector protocol, config schema, and required engine API.
 BOT_ENGINE_PROTOCOL_REQUIRED = 1
@@ -1876,7 +1876,10 @@ def resource_report(root, active_accounts=0):
     avail_ram = system.get("available_ram_bytes")
     total_ram = system.get("total_ram_bytes")
     cores = int(system.get("cpu_cores") or max(1, os.cpu_count() or 1))
-    reserve_disk = int(float(os.environ.get("GS_DISK_RESERVE_GB", "3")) * (1024 ** 3))
+    # Keep a smaller but non-zero safety reserve so modest disks can still host
+    # one isolated terminal. Never consume the final 512 MiB of free disk.
+    reserve_disk_gb = max(0.5, float(os.environ.get("GS_DISK_RESERVE_GB", "1.0")))
+    reserve_disk = int(reserve_disk_gb * (1024 ** 3))
     # Low-memory admission policy: keep at least 512 MiB free for Windows and
     # broker/runtime overhead by default. This is a reserve, not a claim that
     # an entire Windows+MT5 installation can operate in 512 MiB total RAM.
@@ -1890,7 +1893,10 @@ def resource_report(root, active_accounts=0):
     terminal = (find_terminals() or [None])[0]
     terminal_bytes = _directory_size(os.path.dirname(terminal)) if terminal else 0
     # A missing/unknown terminal size uses a conservative minimum estimate.
-    per_terminal_disk = max(terminal_bytes, int(float(os.environ.get("GS_DISK_PER_ACCOUNT_GB", "0.75")) * (1024 ** 3)))
+    # Use the measured terminal footprint when available. The 256 MiB fallback
+    # is only an estimate for an unmeasured installation; copytree still has to
+    # succeed before an account worker is started.
+    per_terminal_disk = max(terminal_bytes, int(float(os.environ.get("GS_DISK_PER_ACCOUNT_GB", "0.25")) * (1024 ** 3)))
     disk_slots = max(0, (free_disk - reserve_disk) // max(per_terminal_disk, 1)) if free_disk else 0
     ram_slots = max(0, (avail_ram - reserve_ram) // max(ram_per_account, 1)) if avail_ram is not None else 0
     # Two isolated terminal workers per logical core is a starting estimate; high CPU
@@ -1927,7 +1933,7 @@ def resource_report(root, active_accounts=0):
             "estimated_ram_slots": int(ram_slots), "estimated_cpu_slots": int(cpu_slots),
             "active_account_workers": active_accounts, "effective_capacity": int(effective_capacity),
             "available_account_slots": max(0, int(effective_capacity) - active_accounts),
-            "draining": bool(draining), "resource_policy": "lowram-adaptive-v2",
+            "draining": bool(draining), "resource_policy": "low-resource-adaptive-v3",
             "ram_reserve_bytes": reserve_ram, "ram_per_account_estimate_bytes": ram_per_account}
 
 def find_terminals():
@@ -2818,9 +2824,20 @@ def selftest():
         os.environ["GS_DISK_PER_ACCOUNT_GB"] = "0.1"
         os.environ["GS_MT5_API_READY"] = "1"
         _system_resource_metrics = lambda root: {"free_disk_bytes": 10 * 1024**3, "total_disk_bytes": 20 * 1024**3, "used_disk_bytes": 10 * 1024**3, "available_ram_bytes": int(1.2 * 1024**3), "total_ram_bytes": 8 * 1024**3, "used_ram_bytes": int(6.8 * 1024**3), "ram_free_percent": 15.0, "memory_percent": 85.0, "cpu_cores": 8, "cpu_percent": 10.0}
-        find_terminals = lambda: [None]
+        # Model an installed terminal. A Windows host without MT5 must remain
+        # draining; this test is specifically about low-resource capacity, not
+        # about bypassing the terminal-readiness safety gate.
+        _test_terminal_dir = tempfile.mkdtemp()
+        _test_terminal_path = os.path.join(_test_terminal_dir, "terminal64.exe")
+        find_terminals = lambda: [_test_terminal_path]
         _lowram = resource_report(tempfile.mkdtemp(), 0)
         check("low-RAM host with 1.2 GiB available can admit one isolated demo worker", _lowram["effective_capacity"] == 1 and _lowram["available_account_slots"] == 1 and not _lowram["draining"])
+        _system_resource_metrics = lambda root: {"free_disk_bytes": int(1.0 * 1024**3), "total_disk_bytes": 20 * 1024**3, "available_ram_bytes": int(1.2 * 1024**3), "total_ram_bytes": 8 * 1024**3, "cpu_cores": 8, "cpu_percent": 10.0}
+        _lowdisk = resource_report(tempfile.mkdtemp(), 0)
+        check("low-storage host preserves a safety reserve and can admit one measured small terminal", _lowdisk["effective_capacity"] == 1 and _lowdisk["available_account_slots"] == 1)
+        _system_resource_metrics = lambda root: {"free_disk_bytes": int(0.4 * 1024**3), "total_disk_bytes": 20 * 1024**3, "available_ram_bytes": int(1.2 * 1024**3), "total_ram_bytes": 8 * 1024**3, "cpu_cores": 8, "cpu_percent": 10.0}
+        _disk_too_low = resource_report(tempfile.mkdtemp(), 0)
+        check("disk below the 512 MiB safety reserve admits no new worker", _disk_too_low["effective_capacity"] == 0 and _disk_too_low["draining"])
         _system_resource_metrics = lambda root: {"free_disk_bytes": 10 * 1024**3, "total_disk_bytes": 20 * 1024**3, "available_ram_bytes": int(0.4 * 1024**3), "total_ram_bytes": 8 * 1024**3, "cpu_cores": 8, "cpu_percent": 10.0}
         _too_low = resource_report(tempfile.mkdtemp(), 0)
         check("host below the 512 MiB reserve admits no new worker", _too_low["effective_capacity"] == 0 and _too_low["draining"])
