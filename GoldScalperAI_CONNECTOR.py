@@ -353,13 +353,45 @@ class MT5Broker:
                     except Exception:
                         log.error("isolated MT5 terminal process did not exit cleanly")
     def account(self):
+        """Return broker facts and a conservative, explainable trading-readiness report.
+
+        Terminal discovery or a successful initialize() call alone never means that
+        the assigned account is authenticated or allowed to trade. Missing MT5
+        permission fields fail closed rather than being assumed true.
+        """
         a, ti = self.mt5.account_info(), self.mt5.terminal_info()
-        if a is None or ti is None:
-            raise ConnectionError("no account info")
-        mode = {0: "demo", 1: "contest", 2: "live"}.get(a.trade_mode, "unknown")
+        if a is None:
+            raise ConnectionError("MT5 account_info() returned no authenticated account; check broker login, password, and server")
+        if ti is None:
+            raise ConnectionError("MT5 terminal_info() is unavailable; terminal session is not ready")
+        mode = {0: "demo", 1: "contest", 2: "live"}.get(getattr(a, "trade_mode", None), "unknown")
+        connected = bool(getattr(ti, "connected", False))
+        account_trade = bool(getattr(a, "trade_allowed", False))
+        account_expert = bool(getattr(a, "trade_expert", False))
+        terminal_trade = bool(getattr(ti, "trade_allowed", False))
+        terminal_api_disabled = bool(getattr(ti, "tradeapi_disabled", True))
+        permission_checks = {
+            "terminal_connected": connected,
+            "account_trade_allowed": account_trade,
+            "account_expert_trading_allowed": account_expert,
+            "terminal_trade_allowed": terminal_trade,
+            "terminal_api_not_disabled": not terminal_api_disabled,
+        }
+        blockers = [name for name, passed in permission_checks.items() if not passed]
+        trade_allowed = not blockers
+        readiness = {
+            "account_authenticated": bool(str(getattr(a, "login", "")).strip() and str(getattr(a, "server", "")).strip()),
+            "terminal_connected": connected,
+            "trade_permissions": permission_checks,
+            "ready_for_new_entries": trade_allowed,
+            "blockers": blockers,
+            "checked_at": time.time(),
+        }
         return dict(login=str(a.login), server=a.server, mode=mode, balance=a.balance, equity=a.equity,
                     margin_free=a.margin_free, margin_level=a.margin_level, profit=a.profit, currency=a.currency,
-                    trade_allowed=bool(a.trade_allowed and ti.trade_allowed), connected=bool(ti.connected))
+                    trade_allowed=trade_allowed, connected=connected, trade_expert=account_expert,
+                    terminal_trade_allowed=terminal_trade, terminal_tradeapi_disabled=terminal_api_disabled,
+                    broker_readiness=readiness)
     def symbols(self):
         return [s.name for s in (self.mt5.symbols_get() or [])]
     def select(self, symbol):
@@ -377,6 +409,20 @@ class MT5Broker:
         if result["volume_max"] < result["volume_min"] or result["digits"] < 0:
             raise ConnectionError("broker returned an inconsistent symbol specification")
         return result
+    def symbol_readiness(self, symbol):
+        """Inspect the assigned gold symbol without placing a test order."""
+        if not symbol or not self.select(symbol):
+            return {"symbol": symbol, "selected": False, "trade_mode": None,
+                    "ready_for_new_entries": False, "blockers": ["gold_symbol_not_selectable"]}
+        spec = self.spec(symbol)
+        trade_mode = int(spec.get("trade_mode", 0))
+        mode_ok = trade_mode in (1, 2, 4)  # long-only, short-only, or full trading
+        blockers = [] if mode_ok else ["gold_symbol_trading_disabled_or_close_only"]
+        return {"symbol": symbol, "selected": True, "trade_mode": trade_mode,
+                "digits": int(spec["digits"]), "volume_min": float(spec["volume_min"]),
+                "volume_max": float(spec["volume_max"]), "volume_step": float(spec["volume_step"]),
+                "ready_for_new_entries": mode_ok, "blockers": blockers}
+
     def margin_required(self, symbol, side, volume, price):
         """Use the broker terminal's OrderCalcMargin; never estimate leverage/margin."""
         order_type = self.mt5.ORDER_TYPE_BUY if side == "BUY" else self.mt5.ORDER_TYPE_SELL
@@ -837,6 +883,8 @@ class AccountRunner(threading.Thread):
         super().__init__(daemon=True, name="runner-" + assignment["account_id"][:6])
         self.conn, self.a = conn, assignment
         self.engine, self.stop_evt, self.state = None, threading.Event(), "starting"
+        self.broker_readiness = {"status": "WAITING", "ready_for_new_entries": False,
+                                 "blockers": ["broker_login_not_yet_verified"]}
         self.cmds = queue.Queue()
         self.pending_command_ids = set()
         self.pending_command_lock = threading.Lock()
@@ -873,12 +921,25 @@ class AccountRunner(threading.Thread):
                 broker.connect(creds["login"], creds["password"], creds["server"], self.a["mode"])
                 acct = broker.account()
                 validate_account_identity(acct, creds, self.a["mode"])
+                self.broker_readiness = dict(acct.get("broker_readiness") or {})
+                self.broker_readiness["status"] = ("READY" if self.broker_readiness.get("ready_for_new_entries") else "CONNECTED_TRADING_DISABLED")
+                # A broker-connected account with trading disabled may still have
+                # existing positions that require supervision. Do not kill its
+                # manager; the BOT's existing entry_block_reason() prevents entries.
                 if isinstance(self.issue, dict) and self.issue.get("status") == "ACTIVE":
                     self.issue.update(status="RESOLVED", resolved_at=time.time())
                 self.last_successful_connection_at = time.time()
                 cfg = (self.conn.engine_cfg or {}).get("supervisor")
                 eng = AccountEngine(broker, self.conn.store, self.a["account_id"], self.a["mode"], self.a.get("licence_key"), cfg, self.a.get("symbol_hint"))
                 eng.start()
+                symbol_check = broker.symbol_readiness(eng.symbol)
+                self.broker_readiness["symbol"] = symbol_check
+                if not symbol_check.get("ready_for_new_entries"):
+                    self.broker_readiness.setdefault("blockers", []).extend(symbol_check.get("blockers", []))
+                self.broker_readiness["ready_for_new_entries"] = bool(
+                    self.broker_readiness.get("ready_for_new_entries") and symbol_check.get("ready_for_new_entries"))
+                self.broker_readiness["status"] = ("READY" if self.broker_readiness["ready_for_new_entries"]
+                                                     else "CONNECTED_NOT_TRADE_READY")
                 self.engine, self.state, backoff = eng, "running", 2
                 self.apply(self.a, self.conn.server_time or time.time())
                 while not self.stop_evt.is_set():
@@ -887,12 +948,17 @@ class AccountRunner(threading.Thread):
                     time.sleep(POLL_DELAY)
             except FatalMismatch as e:
                 self.state = "blocked_account_mismatch"
+                self.broker_readiness = {"status": "IDENTITY_MISMATCH", "ready_for_new_entries": False,
+                                         "blockers": ["assigned_account_identity_not_verified"], "checked_at": time.time()}
                 self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
                 log.error("%s", _safe_diagnostic(e))
                 self.engine = None
                 self.stop_evt.wait(30)
             except Exception as e:
                 self.state = "reconnecting"
+                self.broker_readiness = {"status": "CONNECTION_FAILED", "ready_for_new_entries": False,
+                                         "blockers": [_diagnostic_category(e)], "last_error": _safe_diagnostic(e),
+                                         "checked_at": time.time()}
                 self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
                 log.warning("runner error: %s", _safe_diagnostic(e))
                 if self.engine:
@@ -1693,6 +1759,7 @@ def _account_worker_main_impl(account_id, root_dir, account_dir, terminal=None):
                 snap["account_id"] = account_id
                 snap["connector_version"] = VERSION
                 snap["connector_issue"] = runner.issue
+                snap["broker_readiness"] = runner.broker_readiness
                 snap["connector_status_ts"] = time.time()
                 snap["worker_pid"] = os.getpid()
                 tmp = status_path + ".tmp"
@@ -1923,49 +1990,118 @@ def provision_mt5():
         log.error("MT5 auto-install failed: %s", e)
     return found
 
-def startup(install):
-    """Register this connector for the current Windows user without elevation.
+def _startup_command():
+    """Build the exact per-user logon command for source and frozen installs."""
+    if getattr(sys, "frozen", False):
+        argv = [sys.executable, "desktop"]
+    else:
+        py = sys.executable
+        if py.lower().endswith("python.exe"):
+            candidate = py[:-10] + "pythonw.exe"
+            if os.path.isfile(candidate):
+                py = candidate
+        argv = [py, os.path.abspath(__file__), "desktop"]
+    return subprocess.list2cmdline(argv)
 
-    MT5's Python API needs the interactive user's Windows session. The current-user Run key is
-    therefore preferable to an elevated machine-wide service or a scheduled task
-    that can fail under standard-user permissions.
+
+def _startup_vbs_contents(command):
+    """Return a UTF-16-friendly VBScript launcher for the user's Startup folder."""
+    # VBScript doubles embedded quotes inside string literals. The Startup-folder
+    # fallback is also per-user and does not require Task Scheduler/admin rights.
+    escaped = str(command).replace('"', '""')
+    return 'Set gsShell = CreateObject("WScript.Shell")\r\ngsShell.Run "' + escaped + '", 1, False\r\n'
+
+
+def _startup_folder_script_path():
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        appdata = os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "GoldScalperAI.vbs")
+
+
+def startup(install):
+    """Register logon startup for the current Windows user without elevation.
+
+    First use HKCU\\Run and read it back to verify the exact command. If registry
+    policy/ACLs deny that write, fall back to a per-user Startup-folder VBScript.
+    Neither route needs administrator privileges or a Windows service, which is
+    important because MT5's Python API must run in the interactive user session.
     """
     if platform.system() != "Windows":
         raise RuntimeError("Windows user startup is available only on Windows")
     import winreg
     run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
     value_name = "GoldScalperAI"
+    startup_script = _startup_folder_script_path()
+    registry_error = None
+    folder_error = None
     if install:
-        if getattr(sys, "frozen", False):
-            command = subprocess.list2cmdline([sys.executable, "desktop"])
-        else:
-            py = sys.executable
-            if py.lower().endswith("python.exe"):
-                candidate = py[:-10] + "pythonw.exe"
-                if os.path.exists(candidate):
-                    py = candidate
-            command = subprocess.list2cmdline([py, os.path.abspath(__file__), "desktop"])
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
-        log.info("Windows current-user startup registration verified (no administrator permission required)")
-    else:
+        command = _startup_command()
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
-                try:
-                    winreg.DeleteValue(key, value_name)
-                except FileNotFoundError:
-                    pass
-        except FileNotFoundError:
-            pass
-        # Clean up a legacy per-user scheduled task if one exists. Failure to
-        # remove a legacy task must not prevent normal uninstall or startup.
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as key:
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, command)
+                stored, kind = winreg.QueryValueEx(key, value_name)
+                if kind != winreg.REG_SZ or stored != command:
+                    raise OSError("Windows did not preserve the startup command exactly")
+            # Remove a previous fallback to avoid launching the connector twice.
+            try:
+                if os.path.exists(startup_script):
+                    os.remove(startup_script)
+            except OSError as cleanup_error:
+                log.warning("could not remove obsolete Startup-folder fallback: %s", _safe_diagnostic(cleanup_error))
+            log.info("Windows startup registration verified in the current-user Run key")
+            return True
+        except Exception as exc:
+            registry_error = exc
+            log.warning("current-user Run-key startup registration unavailable; trying Startup folder: %s", _safe_diagnostic(exc))
         try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.run(["schtasks", "/Delete", "/TN", "GoldScalperAI", "/F"],
-                           capture_output=True, text=True, timeout=10, creationflags=flags)
-        except Exception:
-            pass
-        log.info("Windows current-user startup registration removed")
+            os.makedirs(os.path.dirname(startup_script), exist_ok=True)
+            payload = _startup_vbs_contents(command).encode("utf-16")
+            atomic_write(startup_script, payload)
+            with open(startup_script, "r", encoding="utf-16") as check_file:
+                verified = check_file.read()
+            if verified != _startup_vbs_contents(command):
+                raise OSError("Startup-folder launcher verification failed")
+            log.warning("Windows startup registered through the current-user Startup folder; Run-key access was unavailable")
+            return True
+        except Exception as exc:
+            folder_error = exc
+            raise RuntimeError(
+                "Could not register Windows logon startup. Current-user Run key: %s. Startup folder: %s. "
+                "No administrator access is required by this connector; check Windows account/profile permissions or security policy."
+                % (_safe_diagnostic(registry_error), _safe_diagnostic(folder_error))
+            )
+    # Uninstall cleanup: attempt both mechanisms independently and report any
+    # permission problem instead of silently claiming startup was removed.
+    cleanup_errors = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, value_name)
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        cleanup_errors.append("Run key: %s" % _safe_diagnostic(exc))
+    try:
+        if os.path.exists(startup_script):
+            os.remove(startup_script)
+    except Exception as exc:
+        cleanup_errors.append("Startup folder: %s" % _safe_diagnostic(exc))
+    # Remove an older scheduled-task registration if present; it is not used for
+    # new installs and failure to remove it is diagnostic, not a startup blocker.
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        result = subprocess.run(["schtasks", "/Delete", "/TN", "GoldScalperAI", "/F"],
+                                capture_output=True, text=True, timeout=10, creationflags=flags)
+        if result.returncode not in (0, 1) and "cannot find" not in (result.stderr or "").lower():
+            log.info("legacy scheduled-task cleanup returned: %s", _safe_diagnostic(result.stderr or result.stdout))
+    except Exception as exc:
+        log.info("legacy scheduled-task cleanup skipped: %s", _safe_diagnostic(exc))
+    if cleanup_errors:
+        raise RuntimeError("Could not fully remove Windows startup registration: " + "; ".join(cleanup_errors))
+    log.info("Windows current-user startup registration removed")
     return True
 
 
@@ -2173,10 +2309,10 @@ def desktop_app():
         grid.columnconfigure(idx%3, weight=1)
 
     ttk.Label(outer, text="ASSIGNED MT5 ACCOUNTS", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(5, 6))
-    columns = ("account", "mode", "broker", "terminal", "trade", "engine", "positions", "equity", "floating", "entry")
+    columns = ("account", "mode", "broker", "terminal", "trade", "readiness", "engine", "positions", "equity", "floating", "entry")
     tree = ttk.Treeview(outer, columns=columns, show="headings", height=7)
-    headings = {"account":"Account", "mode":"Mode", "broker":"Broker server", "terminal":"MT5", "trade":"Trade permission", "engine":"Engine", "positions":"Positions", "equity":"Equity", "floating":"Floating P/L", "entry":"Entry state"}
-    widths = {"account":100,"mode":65,"broker":130,"terminal":80,"trade":105,"engine":125,"positions":75,"equity":90,"floating":95,"entry":170}
+    headings = {"account":"Account", "mode":"Mode", "broker":"Broker server", "terminal":"MT5", "trade":"Trade permission", "readiness":"Broker readiness", "engine":"Engine", "positions":"Positions", "equity":"Equity", "floating":"Floating P/L", "entry":"Entry state"}
+    widths = {"account":100,"mode":65,"broker":130,"terminal":80,"trade":105,"readiness":155,"engine":125,"positions":75,"equity":90,"floating":95,"entry":170}
     for col in columns:
         tree.heading(col, text=headings[col]); tree.column(col, width=widths[col], minwidth=55, stretch=(col in ("broker","entry")))
     tree.pack(fill="x", pady=(0, 10))
@@ -2276,9 +2412,13 @@ def desktop_app():
             issue = st.get("connector_issue")
             if isinstance(issue, dict) and issue.get("status") == "ACTIVE":
                 account_issues.append("%s: %s" % (aid, issue.get("message", issue.get("category"))))
+            readiness = st.get("broker_readiness") or {}
+            readiness_label = str(readiness.get("status") or "NOT_VERIFIED")
+            if readiness.get("blockers"):
+                readiness_label += " • " + ", ".join(str(x) for x in readiness.get("blockers", [])[:2])
             tree.insert("", "end", values=(str(st.get("login", aid)), str(st.get("mode", "—")).upper(),
                 st.get("server", "—"), "CONNECTED" if st.get("mt5_connected") else "DISCONNECTED",
-                "ALLOWED" if st.get("trade_allowed") else "DISABLED",
+                "ALLOWED" if st.get("trade_allowed") else "DISABLED", readiness_label,
                 st.get("engine_state", st.get("entry_block", "starting")), st.get("open_positions_count", 0),
                 ("%.2f %s" % (float(st.get("equity") or 0), st.get("currency") or "")),
                 ("%.2f" % float(st.get("profit") or 0)), st.get("entry_block", "—")))
@@ -2332,6 +2472,12 @@ def selftest():
     check("live bridge constants are bound from the BOT engine", MAGIC == _bot_engine.MAGIC and POLL_DELAY == _bot_engine.POLL_DELAY and HEARTBEAT_SECONDS >= 1.0)
     check("startup diagnostics redact secrets and remain available before GUI startup",
           "[REDACTED]" in _safe_diagnostic("token=private-value") and callable(_startup_error_dialog))
+    _startup_test_command = subprocess.list2cmdline([r"C:\Program Files\Gold Scalper AI\GoldScalperAI_Connector.exe", "desktop"])
+    _startup_test_vbs = _startup_vbs_contents(_startup_test_command)
+    check("Windows startup fallback safely quotes executable paths with spaces",
+          'GoldScalperAI_Connector.exe' in _startup_test_vbs and 'gsShell.Run ' in _startup_test_vbs and _startup_test_vbs.endswith("\r\n"))
+    check("Windows startup fallback uses a per-user Startup folder, not an elevated service",
+          os.path.join("Microsoft", "Windows", "Start Menu", "Programs", "Startup", "GoldScalperAI.vbs") in _startup_folder_script_path())
     check("remote BOT fallback is opt-in and requires an immutable commit URL",
           not BOT_ENGINE_SOURCE_URL or _is_immutable_engine_url(BOT_ENGINE_SOURCE_URL))
     check("moving BOT main-branch URLs are rejected for fallback",
@@ -2387,6 +2533,30 @@ def selftest():
     except FatalMismatch:
         _permission_is_separate = False
     check("assigned MT5 identity is verified separately from trade permission", all(_identity_checks) and _permission_is_separate)
+    _ready_probe = MT5Broker.__new__(MT5Broker)
+    class _ReadyMT5:
+        def account_info(self): return type("Account", (), {"login": 123456, "server": "Broker-Demo", "trade_mode": 0,
+            "balance": 100.0, "equity": 100.0, "margin_free": 100.0, "margin_level": 0.0, "profit": 0.0,
+            "currency": "USD", "trade_allowed": True, "trade_expert": True})()
+        def terminal_info(self): return type("Terminal", (), {"connected": True, "trade_allowed": True, "tradeapi_disabled": False})()
+    _ready_probe.mt5 = _ReadyMT5()
+    _ready_account = _ready_probe.account()
+    class _BlockedMT5(_ReadyMT5):
+        def terminal_info(self): return type("Terminal", (), {"connected": True, "trade_allowed": True, "tradeapi_disabled": True})()
+    _ready_probe.mt5 = _BlockedMT5()
+    _blocked_account = _ready_probe.account()
+    check("broker readiness requires authenticated account, terminal connection, account permissions and enabled terminal API",
+          _ready_account["broker_readiness"]["ready_for_new_entries"] and
+          not _blocked_account["broker_readiness"]["ready_for_new_entries"] and
+          "terminal_api_not_disabled" in _blocked_account["broker_readiness"]["blockers"])
+    _symbol_probe = MT5Broker.__new__(MT5Broker)
+    _symbol_probe.select = lambda _symbol: True
+    _symbol_probe.spec = lambda _symbol: {"trade_mode": 4, "digits": 2, "volume_min": 0.01, "volume_max": 100.0, "volume_step": 0.01}
+    _symbol_ready = _symbol_probe.symbol_readiness("XAUUSD")
+    _symbol_probe.spec = lambda _symbol: {"trade_mode": 3, "digits": 2, "volume_min": 0.01, "volume_max": 100.0, "volume_step": 0.01}
+    _symbol_blocked = _symbol_probe.symbol_readiness("XAUUSD")
+    check("gold symbol readiness accepts enabled trade modes and rejects close-only mode",
+          _symbol_ready["ready_for_new_entries"] and not _symbol_blocked["ready_for_new_entries"])
     check("all original strategy calculations available", strategy_gaps() == [])
     # Regression parity: MQL5 GoldScalperEA uses goldPipSize=0.01 and RiskManager
     # converts spreadPips back to USD with *0.10. A $0.20 spread contributes $2.00.
@@ -2433,8 +2603,8 @@ def selftest():
         def account_info(self):
             return type("Account", (), {"login": 123456, "server": "Broker-Demo", "trade_mode": 0,
                 "balance": 100.0, "equity": 100.0, "margin_free": 100.0, "margin_level": 0.0,
-                "profit": 0.0, "currency": "USD", "trade_allowed": False})()
-        def terminal_info(self): return type("Terminal", (), {"trade_allowed": False, "connected": True})()
+                "profit": 0.0, "currency": "USD", "trade_allowed": False, "trade_expert": False})()
+        def terminal_info(self): return type("Terminal", (), {"trade_allowed": False, "tradeapi_disabled": False, "connected": True})()
         def last_error(self): return (0, "ok")
     _fake_init = _FakeMT5Init()
     _mt5_init_probe = MT5Broker.__new__(MT5Broker)
