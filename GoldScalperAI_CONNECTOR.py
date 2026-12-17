@@ -3143,11 +3143,17 @@ def selftest():
     _portable_before = os.environ.get("GS_MT5_PORTABLE")
     _delay_before = os.environ.get("GS_MT5_START_DELAY")
     _original_popen = subprocess.Popen
+    _original_platform_system_init = platform.system
     _popen_calls = []
     class _FakeTerminalProcess:
         pid = 12345
         def poll(self): return 0
     subprocess.Popen = lambda *args, **kwargs: (_popen_calls.append((args, kwargs)) or _FakeTerminalProcess())
+    # This test checks the MT5 initialize arguments, not Windows platform
+    # discovery.  platform.system() may itself spawn a subprocess on Windows;
+    # doing that while Popen is deliberately replaced by our fake process
+    # makes the test fail before the connector reaches initialize().
+    platform.system = lambda: "Linux"
     os.environ["GS_MT5_PORTABLE"] = "1"
     os.environ["GS_MT5_START_DELAY"] = "0"
     try:
@@ -3159,6 +3165,7 @@ def selftest():
                             _mt5_init_probe.account()["trade_allowed"] is False)
     finally:
         subprocess.Popen = _original_popen
+        platform.system = _original_platform_system_init
         if _portable_before is None: os.environ.pop("GS_MT5_PORTABLE", None)
         else: os.environ["GS_MT5_PORTABLE"] = _portable_before
         if _delay_before is None: os.environ.pop("GS_MT5_START_DELAY", None)
