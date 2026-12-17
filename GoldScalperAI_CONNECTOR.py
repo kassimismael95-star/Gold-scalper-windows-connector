@@ -801,6 +801,51 @@ if _missing_engine_api:
     raise RuntimeError("Loaded BOT engine is incompatible; missing required API: %s" % ", ".join(_missing_engine_api))
 _bot_engine.log = log
 
+# Connector/BOT compatibility: older protocol-compatible BOT engines may not
+# expose snapshot_fast(). Provide the same non-blocking status API at the
+# connector boundary so the heartbeat/status writer never waits behind broker
+# I/O while AccountEngine.step() owns its lock. This is diagnostics only; it
+# does not participate in signal generation, entries, sizing, or trade actions.
+if not callable(getattr(_bot_engine.AccountEngine, "snapshot_fast", None)):
+    def _connector_snapshot_fast(self):
+        engine_lock = getattr(self, "lock", None)
+        if engine_lock is None:
+            result = self.snapshot()
+            if isinstance(result, dict):
+                result.setdefault("snapshot_stale", False)
+                result.setdefault("snapshot_generated_at", time.time())
+            return result
+        if not engine_lock.acquire(blocking=False):
+            cached = getattr(self, "_snapshot_cache", None)
+            if isinstance(cached, dict):
+                result = dict(cached)
+                result["snapshot_stale"] = True
+                result.setdefault("snapshot_generated_at", 0)
+                return result
+            return {
+                "account_id": getattr(self, "account_id", None),
+                "snapshot_stale": True,
+                "snapshot_generated_at": 0,
+                "snapshot_busy": True,
+                "engine_state": "STATUS_SNAPSHOT_BUSY",
+                "entry_block": "broker_operation_in_progress",
+            }
+        try:
+            result = self.snapshot()
+            if not isinstance(result, dict):
+                result = {"account_id": getattr(self, "account_id", None),
+                          "engine_state": "STATUS_SNAPSHOT_INVALID"}
+            result["snapshot_stale"] = False
+            result["snapshot_generated_at"] = time.time()
+            try:
+                self._snapshot_cache = dict(result)
+            except Exception:
+                pass
+            return result
+        finally:
+            engine_lock.release()
+    _bot_engine.AccountEngine.snapshot_fast = _connector_snapshot_fast
+
 # The connector is the final execution boundary for live-account supervision.
 # Older BOT engine revisions may not yet contain the live-validation guard, so
 # enforce the policy here as well. Until the server explicitly sends the JSON
