@@ -727,13 +727,20 @@ def _download_compatible_engine():
 _engine_override = os.environ.get("GS_BOT_ENGINE_PATH", "").strip()
 _engine_candidates = ([os.path.abspath(os.path.expandvars(os.path.expanduser(_engine_override)))]
                       if _engine_override else [])
-_engine_candidates += [
-    # Persistent verified cache is essential for offline Windows restarts. The
-    # connector must not require GitHub merely to import after a reboot.
-    os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"),
-    os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
-    os.path.join(_BUNDLE_ROOT, "bot.py"),
-]
+if not _engine_override:
+    # Prefer the BOT source shipped beside this connector. The two GitHub
+    # repositories are released independently, so a persistent cache or an
+    # older renamed GoldScalperAI_BOT.py can have the same protocol number
+    # while still containing stale trading behavior. In the source/CI layout,
+    # bot.py is the authoritative paired engine file. In the Windows installer
+    # layout, bot.py may be absent and the bundled canonical filename is used.
+    _engine_candidates += [
+        os.path.join(_BUNDLE_ROOT, "bot.py"),
+        os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
+        # Keep the verified cache as an offline fallback only when no paired
+        # engine is shipped with this connector.
+        os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"),
+    ]
 _BOT_ENGINE_PATH = None
 _engine_errors = []
 for _candidate in _engine_candidates:
