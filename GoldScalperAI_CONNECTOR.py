@@ -8,15 +8,16 @@ from GoldScalperAI_BOT.py. Owns only MT5 adapter, local persistence/secret store
 lease, command transport, broker execution and broker-result verification. It contains no strategy policy.
 
 WINDOWS USE (64-bit Windows, Python 3.9+ installed once):
-  1. Install/run the connector release. If the paired BOT engine is not bundled locally,
-     the connector downloads the current GoldScalperAI_BOT.py from the separate
-     BOT GitHub repository and verifies its connector protocol and required API before import.
-  2. Run: python GoldScalperAI_CONNECTOR.py
+  1. Install/run the paired release with connector.py and bot.py (or the bundled
+     GoldScalperAI_BOT.py) together. The connector validates the BOT engine protocol
+     and required API before any account worker can start. An optional remote engine
+     source must be explicitly pinned to an immutable 40-character Git commit URL.
+  2. Run: python connector.py
   3. The dashboard reports Render registration/heartbeat, MT5 terminal, account workers and diagnostics.
      Use Run in background to hide the dashboard while the bridge keeps running; reopen it
      from the Gold Scalper AI notification-area icon.
   The connector installs its missing Python dependencies, detects an existing official MT5 terminal (it does not install MT5), registers this PC
-  directly with the BOT Render API (no enrollment key), and registers itself to start at Windows logon.
+  directly with the BOT Render API using an owner-issued enrollment key, and registers itself to start at Windows logon.
   Broker account credentials are retrieved securely from the BOT when the WEB account is assigned.
 Other commands: status | install-startup | uninstall-startup | selftest
 
@@ -26,7 +27,7 @@ One connector installation supervises isolated account workers. Render schedules
 import argparse, base64, collections, ctypes, datetime, hashlib, json, logging, math, os, platform, queue
 import re, socket, sqlite3, subprocess, sys, threading, time, uuid, shutil, secrets
 
-VERSION = "5.9.4"
+VERSION = "5.9.7"
 # Release labels are diagnostic only. Runtime compatibility is determined by the
 # stable connector protocol, config schema, and required engine API.
 BOT_ENGINE_PROTOCOL_REQUIRED = 1
@@ -36,7 +37,7 @@ REQUIRED_BACKEND_CAPABILITIES = frozenset({
     "engine_config_v1", "worker_command_ack_v1", "worker_command_result_v1",
     "worker_account_credentials_v1", "worker_log_ingest_v1",
     "account_assignment_v1", "account_telemetry_v1", "position_events_v1",
-    "worker_lease_v1",
+    "worker_lease_v1", "worker_heartbeat_ack_v2",
 })
 # Runtime fallback is deliberately opt-in. The installer bundles the paired BOT
 # engine; silently falling back to a moving main-branch URL can load stale code.
@@ -290,6 +291,27 @@ def _hide_windows_for_process(pid):
         return False
 
 
+def _hide_terminal_windows_for_path(path, psutil_module=None):
+    """Hide only MT5 processes whose executable path belongs to this account worker."""
+    if platform.system() != "Windows" or not path:
+        return 0
+    try:
+        psutil_module = psutil_module or ensure_package("psutil", "psutil")
+        wanted = os.path.normcase(os.path.abspath(path))
+        hidden = 0
+        for proc in psutil_module.process_iter(["pid", "exe"]):
+            try:
+                exe = proc.info.get("exe")
+                if exe and os.path.normcase(os.path.abspath(exe)) == wanted:
+                    hidden += int(bool(_hide_windows_for_process(int(proc.info["pid"]))))
+            except Exception:
+                continue
+        return hidden
+    except Exception as exc:
+        log.debug("MT5 startup-window suppression unavailable: %s", _safe_diagnostic(exc))
+        return 0
+
+
 class MT5Broker:
     DONE = (10009, 10008, 10010)
     def __init__(self, path=None):
@@ -301,57 +323,86 @@ class MT5Broker:
         self.expected_mode = str(expected_mode or "").strip().lower()
         if self.expected_mode not in ("demo", "live"):
             raise FatalMismatch("account assignment must explicitly select DEMO or LIVE")
-        # Each account worker receives its own copied terminal directory and starts it
-        # in portable mode. This prevents one customer's login/session from replacing another's.
-        if self.path and os.environ.get("GS_MT5_PORTABLE") == "1":
+
+        # The official initialize() call may launch MT5 itself. Start a narrowly
+        # scoped window-suppression watcher BEFORE initialize so the account's
+        # terminal window is hidden as soon as Windows creates it. This avoids
+        # launching a competing /portable process and reduces visible login-window
+        # flashes while preserving the official Python IPC lifecycle.
+        window_stop = threading.Event()
+        window_thread = None
+        if platform.system() == "Windows" and self.path:
             try:
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system() == "Windows" else 0
-                startupinfo = None
-                if platform.system() == "Windows":
-                    startupinfo = subprocess.STARTUPINFO()
-                    startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-                    startupinfo.wShowWindow = 0  # SW_HIDE
-                self.terminal_process = subprocess.Popen(
-                    [self.path, "/portable"], stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, creationflags=flags, startupinfo=startupinfo,
-                )
-                time.sleep(float(os.environ.get("GS_MT5_START_DELAY", "4")))
-                _hide_windows_for_process(self.terminal_process.pid)
-            except Exception as e:
-                log.warning("could not prelaunch isolated MT5 terminal: %s", e)
-        kw = dict(login=int(login), password=password, server=server, timeout=60000)
-        # MetaQuotes documents terminal EXE path as the first positional argument.
-        # Pass portable=True for the per-account terminal copy so each account keeps
-        # its own terminal data/session instead of sharing another account's profile.
-        if self.path:
-            initialized = self.mt5.initialize(
-                self.path, login=int(login), password=password, server=server,
-                timeout=60000, portable=(os.environ.get("GS_MT5_PORTABLE") == "1"))
-        else:
-            initialized = self.mt5.initialize(**kw)
-        if not initialized:
-            raise ConnectionError("mt5.initialize failed: %s" % (self.mt5.last_error(),))
-        if self.terminal_process and self.terminal_process.poll() is None:
-            _hide_windows_for_process(self.terminal_process.pid)
-        self.assert_assigned_identity()
+                psutil_module = ensure_package("psutil", "psutil")
+                def suppress_startup_windows():
+                    while not window_stop.is_set():
+                        _hide_terminal_windows_for_path(self.path, psutil_module)
+                        window_stop.wait(0.08)
+                window_thread = threading.Thread(target=suppress_startup_windows,
+                                                  name="GS-MT5-WindowGuard", daemon=True)
+                window_thread.start()
+            except Exception as exc:
+                log.warning("could not start MT5 startup-window suppression: %s", _safe_diagnostic(exc))
+
+        try:
+            # Do not Popen a second /portable instance: competing terminal launches
+            # are a common source of IPC timeout/send-failed errors on constrained PCs.
+            portable = bool(self.path and os.environ.get("GS_MT5_PORTABLE") == "1")
+            last_error = None
+            for attempt in range(3):
+                try:
+                    if attempt:
+                        try:
+                            self.mt5.shutdown()
+                        except Exception:
+                            pass
+                        time.sleep(2.0 * attempt)
+                    if self.path:
+                        initialized = self.mt5.initialize(
+                            self.path, login=int(login), password=password, server=server,
+                            timeout=60000, portable=portable)
+                    else:
+                        initialized = self.mt5.initialize(
+                            login=int(login), password=password, server=server, timeout=60000)
+                    if initialized:
+                        break
+                    last_error = self.mt5.last_error()
+                    error_code = last_error[0] if isinstance(last_error, (tuple, list)) and last_error else None
+                    if error_code not in (-10005, -10001) or attempt >= 2:
+                        raise ConnectionError("mt5.initialize failed: %s" % (last_error,))
+                    log.warning("MT5 IPC initialization failed (%s); retrying the same isolated terminal (%s/3)",
+                                last_error, attempt + 1)
+                except ConnectionError:
+                    raise
+                except Exception as exc:
+                    last_error = _safe_diagnostic(exc)
+                    if attempt >= 2:
+                        raise ConnectionError("mt5.initialize failed: %s" % last_error)
+            else:
+                raise ConnectionError("mt5.initialize failed after bounded IPC retries: %s" % (last_error,))
+
+            # Verify broker identity and DEMO/LIVE mode only after initialize has
+            # authenticated with the web-supplied credentials. A mismatch is fatal;
+            # never silently adopt a different account from a reused terminal.
+            self.assert_assigned_identity()
+        finally:
+            window_stop.set()
+            if window_thread is not None:
+                window_thread.join(timeout=1.0)
+            if platform.system() == "Windows" and self.path:
+                _hide_terminal_windows_for_path(self.path)
     def assert_assigned_identity(self):
         if not self.expected_credentials or self.expected_mode not in ("demo", "live"):
             raise FatalMismatch("MT5 account identity has not been bound to an assignment")
         validate_account_identity(self.account(), self.expected_credentials, self.expected_mode)
         return True
     def shutdown(self):
-        try: self.mt5.shutdown()
-        finally:
-            if self.terminal_process and self.terminal_process.poll() is None:
-                try:
-                    self.terminal_process.terminate()
-                    self.terminal_process.wait(timeout=5)
-                except Exception:
-                    try:
-                        self.terminal_process.kill()
-                        self.terminal_process.wait(timeout=5)
-                    except Exception:
-                        log.error("isolated MT5 terminal process did not exit cleanly")
+        # Disconnect this Python worker from MT5. The isolated portable terminal
+        # may remain open and hidden so a reconnect can reuse its own account session.
+        try:
+            self.mt5.shutdown()
+        except Exception as exc:
+            log.warning("MT5 API shutdown reported an error: %s", _safe_diagnostic(exc))
     def account(self):
         """Return broker facts and a conservative, explainable trading-readiness report.
 
@@ -393,7 +444,10 @@ class MT5Broker:
                     terminal_trade_allowed=terminal_trade, terminal_tradeapi_disabled=terminal_api_disabled,
                     broker_readiness=readiness)
     def symbols(self):
-        return [s.name for s in (self.mt5.symbols_get() or [])]
+        result = self.mt5.symbols_get()
+        if result is None:
+            raise ConnectionError("MT5 symbols_get failed; symbol state is unknown: %s" % (self.mt5.last_error(),))
+        return [s.name for s in result]
     def select(self, symbol):
         return self.mt5.symbol_select(symbol, True)
     def spec(self, symbol):
@@ -452,8 +506,16 @@ class MT5Broker:
         r = self.mt5.copy_rates_from_pos(symbol, tfc, 0, n)
         return [float(x["close"]) for x in r] if r is not None else []
     def positions(self, symbol):
+        # MT5 returns None on an API/IPC error and an empty tuple when there are
+        # genuinely no positions. Treating None as [] would falsely mark every
+        # managed trade closed during a transient terminal failure, deleting its
+        # recovery state and potentially releasing customer/account protections.
+        raw = self.mt5.positions_get(symbol=symbol)
+        if raw is None:
+            raise ConnectionError("MT5 positions_get failed; broker position state is UNKNOWN, not flat: %s" %
+                                  (self.mt5.last_error(),))
         out = []
-        for p in (self.mt5.positions_get(symbol=symbol) or []):
+        for p in raw:
             if p.magic != MAGIC:
                 continue
             out.append(dict(ticket=p.ticket, identifier=p.identifier, side="BUY" if p.type == 0 else "SELL", volume=p.volume,
@@ -745,8 +807,7 @@ class _ConnectorSafetySupervisor(_BOT_SUPERVISOR_BASE):
         return super().manage(st, pos, tick)
 
     def manage_basket(self, tick):
-        if not self._live_supervisor_validated(self.e):
-            return
+        # Basket reporting is observational only, so it remains available in DEMO and LIVE.
         return super().manage_basket(tick)
 
 # AccountEngine.step() resolves Supervisor from the BOT module's globals.
@@ -772,6 +833,11 @@ UnknownOutcome = _bot_engine.UnknownOutcome
 MAGIC = int(_bot_engine.MAGIC)
 POLL_DELAY = float(_bot_engine.POLL_DELAY)
 HEARTBEAT_SECONDS = max(1.0, min(60.0, float(_bot_engine.HEARTBEAT_SECONDS)))
+# An isolated MT5 worker can take longer than 30-60 seconds to initialize after
+# Windows startup, especially while the terminal is recovering or the IPC bridge
+# is retrying. Keep its lease during this bounded startup window; the coordinator
+# still terminates/reconciles workers that fail to publish a valid status afterward.
+WORKER_STARTUP_GRACE_SECONDS = max(120, min(300, int(os.environ.get("GS_WORKER_STARTUP_GRACE_SECONDS", "180"))))
 
 class ApiError(Exception):
     def __init__(self, status, body):
@@ -784,6 +850,7 @@ class BackendClient:
         if not (url.startswith("https://") or "localhost" in url or "127.0.0.1" in url or os.environ.get("GS_ALLOW_HTTP") == "1"):
             raise ValueError("BOT url must be https")
         self.url, self.token, self.s = url.rstrip("/"), token, requests.Session()
+        self._request_lock = threading.RLock()
         # Retry only connection establishment failures. Do not replay a request
         # after a response may have been processed; the outer supervisor retries
         # the durable/idempotent operation with its own backoff.
@@ -802,7 +869,8 @@ class BackendClient:
         if self.token:
             h["Authorization"] = "Bearer " + self.token
         request_timeout = timeout if isinstance(timeout, tuple) else (5, timeout)
-        r = self.s.request(method, self.url + path, json=body, headers=h, timeout=request_timeout)
+        with self._request_lock:
+            r = self.s.request(method, self.url + path, json=body, headers=h, timeout=request_timeout)
         try:
             data = r.json()
         except ValueError:
@@ -810,6 +878,26 @@ class BackendClient:
         if r.status_code >= 400:
             raise ApiError(r.status_code, data)
         return data
+
+def validate_heartbeat_ack(response, expected_worker_id):
+    """Accept only a complete heartbeat acknowledgement from this exact worker."""
+    if not isinstance(response, dict):
+        raise RuntimeError("BOT heartbeat endpoint returned a non-object acknowledgement")
+    try:
+        server_time = float(response.get("server_time"))
+        lease_ttl = int(response.get("lease_ttl_seconds"))
+    except (TypeError, ValueError):
+        raise RuntimeError("BOT heartbeat acknowledgement is missing valid server time or lease TTL")
+    if not math.isfinite(server_time) or server_time <= 0:
+        raise RuntimeError("BOT heartbeat acknowledgement contains invalid server time")
+    if not 30 <= lease_ttl <= 600:
+        raise RuntimeError("BOT heartbeat acknowledgement contains an invalid lease TTL")
+    if not expected_worker_id or str(response.get("worker_id", "")) != str(expected_worker_id):
+        raise RuntimeError("BOT heartbeat acknowledgement belongs to a different or unknown worker")
+    if not isinstance(response.get("assignments"), list) or not isinstance(response.get("commands"), list):
+        raise RuntimeError("BOT heartbeat acknowledgement is missing assignments or commands")
+    return server_time
+
 
 def validate_backend_contract(config):
     """Validate the stable API contract, not an exact BOT release string."""
@@ -827,15 +915,14 @@ def validate_backend_contract(config):
         raise RuntimeError("BOT engine config schema is incompatible: expected %s, received %s" %
                            (BACKEND_CONFIG_SCHEMA_REQUIRED, schema))
     capabilities = config.get("capabilities")
-    # Older protocol-1 servers did not publish a capability list. They remain
-    # compatible through the protocol/schema contract and their established
-    # routes. When a list is advertised, reject only missing required features.
-    if capabilities is not None:
-        if not isinstance(capabilities, (list, tuple)):
-            raise RuntimeError("BOT engine capabilities must be a list when supplied")
-        missing = sorted(REQUIRED_BACKEND_CAPABILITIES.difference(str(x) for x in capabilities))
-        if missing:
-            raise RuntimeError("BOT backend is missing required connector capabilities: %s" % ", ".join(missing))
+    # The v2 heartbeat acknowledgement is mandatory: without an advertised
+    # capability the connector cannot prove that Render acknowledged this exact
+    # worker identity, so it must not mark the computer online.
+    if not isinstance(capabilities, (list, tuple)):
+        raise RuntimeError("BOT backend does not advertise the required heartbeat acknowledgement capability")
+    missing = sorted(REQUIRED_BACKEND_CAPABILITIES.difference(str(x) for x in capabilities))
+    if missing:
+        raise RuntimeError("BOT backend is missing required connector capabilities: %s" % ", ".join(missing))
     fingerprint = str(config.get("hash", ""))
     if not re.fullmatch(r"[a-fA-F0-9]{16,64}", fingerprint):
         raise RuntimeError("BOT engine config fingerprint is missing or invalid")
@@ -891,6 +978,9 @@ class AccountRunner(threading.Thread):
         self.server_time_offset = None
         self.issue = None
         self.last_successful_connection_at = None
+        self.progress_ts = time.time()
+    def mark_progress(self):
+        self.progress_ts = time.time()
     def apply(self, a, server_time):
         self.a = a
         e = self.engine
@@ -914,11 +1004,15 @@ class AccountRunner(threading.Thread):
             broker = None
             eng = None
             try:
+                self.mark_progress()
                 creds = self.conn.client.call("POST", "/api/v1/workers/accounts/%s/credentials" % self.a["account_id"], {})
+                self.mark_progress()
                 Redactor.secrets.add(creds["password"])
                 broker = make_broker()
                 self.state = "connecting"
+                self.mark_progress()
                 broker.connect(creds["login"], creds["password"], creds["server"], self.a["mode"])
+                self.mark_progress()
                 acct = broker.account()
                 validate_account_identity(acct, creds, self.a["mode"])
                 self.broker_readiness = dict(acct.get("broker_readiness") or {})
@@ -944,13 +1038,16 @@ class AccountRunner(threading.Thread):
                 self.apply(self.a, self.conn.server_time or time.time())
                 while not self.stop_evt.is_set():
                     self._drain_commands()
+                    self.mark_progress()
                     eng.step()
+                    self.mark_progress()
                     time.sleep(POLL_DELAY)
             except FatalMismatch as e:
                 self.state = "blocked_account_mismatch"
                 self.broker_readiness = {"status": "IDENTITY_MISMATCH", "ready_for_new_entries": False,
                                          "blockers": ["assigned_account_identity_not_verified"], "checked_at": time.time()}
                 self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
+                self.mark_progress()
                 log.error("%s", _safe_diagnostic(e))
                 self.engine = None
                 self.stop_evt.wait(30)
@@ -960,6 +1057,7 @@ class AccountRunner(threading.Thread):
                                          "blockers": [_diagnostic_category(e)], "last_error": _safe_diagnostic(e),
                                          "checked_at": time.time()}
                 self.issue = {"status": "ACTIVE", "category": _diagnostic_category(e), "message": _safe_diagnostic(e), "occurred_at": time.time(), "account_id": self.a.get("account_id"), "account_login": str(self.a.get("login") or ""), "broker_server": str(self.a.get("server") or "")}
+                self.mark_progress()
                 log.warning("runner error: %s", _safe_diagnostic(e))
                 if self.engine:
                     try: self.engine.acct = dict(self.engine.acct or {}, connected=False)
@@ -968,16 +1066,26 @@ class AccountRunner(threading.Thread):
                 self.stop_evt.wait(min(60, backoff) + 0.5 * (hash(time.time()) % 3))
                 backoff = min(60, backoff * 2)
             finally:
+                engine_stopped = True
                 if eng:
                     try:
-                        eng.stop()
+                        # Never disconnect MT5 while the independent position
+                        # manager may still be verifying a broker-side action.
+                        engine_stopped = (eng.stop() is not False)
                     except Exception:
+                        engine_stopped = False
                         log.exception("could not stop account position-manager worker cleanly")
-                if broker:
+                if broker and engine_stopped:
                     try:
                         broker.shutdown()
                     except Exception:
                         pass
+                elif broker and not engine_stopped:
+                    # End this isolated account-worker process. Process exit is
+                    # the final boundary that tears down the stuck daemon thread;
+                    # the coordinator will reconcile before starting a replacement.
+                    log.critical("deferring MT5 shutdown because position management is still active; terminating account worker for safe process-level cleanup")
+                    self.stop_evt.set()
     def _drain_commands(self):
         while True:
             try:
@@ -1048,6 +1156,9 @@ class Connector:
                         "mt5_terminal_count": 0, "mt5_api_ready": None,
                         "assigned_accounts": 0, "queued_accounts": None, "scheduler": None}
         self.runner_started_at = {}
+        self.runner_restart_attempts = {}
+        self.runner_restart_after = {}
+        self._log_upload_lock = threading.Lock()
     def set_runtime(self, **values):
         with self.runtime_lock:
             self.runtime.update(values)
@@ -1063,15 +1174,19 @@ class Connector:
         # Save identity and client-generated token BEFORE contacting Render. If the
         # server commits registration but the response is lost, the next attempt
         # presents the same pair and the server can return the same worker record.
-        self.secrets.save({"installation_id": iid, "worker_token": worker_token})
+        enrollment_key = str(saved.get("enrollment_key") or os.environ.get("WORKER_ENROLL_KEY", "") or os.environ.get("GS_WORKER_ENROLL_KEY", "")).strip()
+        if len(enrollment_key) < 32:
+            raise RuntimeError("Owner-issued worker enrollment key is missing or invalid")
+        self.secrets.save({"installation_id": iid, "worker_token": worker_token,
+                           "enrollment_key": enrollment_key})
         partial_cfg = dict(url=url, installation_id=iid)
         atomic_write(self.cfg_path, json.dumps(partial_cfg, separators=(",", ":")).encode())
         self.cfg = partial_cfg
         c = BackendClient(url)
         capacity = max(1, int(resource_report(self.dir, 0).get("effective_capacity", 1)))
         r = c.call("POST", "/api/v1/workers/register", dict(
-            installation_id=iid, worker_token=worker_token, version=VERSION,
-            hostname=socket.gethostname(), capacity=capacity))
+            installation_id=iid, worker_token=worker_token, enrollment_key=enrollment_key,
+            version=VERSION, hostname=socket.gethostname(), capacity=capacity))
         returned_token = r.get("worker_token")
         worker_id = r.get("worker_id")
         if not worker_id or not returned_token:
@@ -1081,14 +1196,15 @@ class Connector:
         # authoritative server token so first-time enrollment remains backward compatible.
         new_cfg = dict(url=url, installation_id=iid, worker_id=worker_id,
                        capacity=r.get("capacity", capacity))
-        self.secrets.save({"installation_id": iid, "worker_token": str(returned_token)})
+        self.secrets.save({"installation_id": iid, "worker_token": str(returned_token),
+                           "enrollment_key": enrollment_key})
         atomic_write(self.cfg_path, json.dumps(new_cfg, separators=(",", ":")).encode())
         self.cfg = new_cfg
         print("enrolled as worker", worker_id)
     def finish_command(self, cid, status, detail):
-        # Persist result before attempting network delivery; retry until the server acknowledges it.
+        # Persist first. The account worker's retry thread delivers the result so a
+        # slow Render response cannot stall the MT5/entry/position-management loop.
         self.store.kv_set("command_result:" + str(cid), {"status": status, "detail": detail, "created_at": time.time()})
-        self._deliver_command_result(cid)
     def _deliver_command_result(self, cid):
         item = self.store.kv_get("command_result:" + str(cid))
         if not item:
@@ -1135,22 +1251,103 @@ class Connector:
             return None
         slot = os.path.join(self._account_dir(account_id), "terminal")
         target = os.path.join(slot, os.path.basename(base))
+        marker = os.path.join(slot, ".gs_terminal_copy_complete.json")
+        # A crash during copytree can leave terminal64.exe present while DLLs or
+        # other required files are missing. Never accept an executable-only test
+        # as proof that the account's isolated terminal copy is complete.
+        try:
+            if os.path.isfile(target) and os.path.isfile(marker):
+                with open(marker, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+                if (manifest.get("source_executable") == os.path.basename(base)
+                        and int(manifest.get("executable_size", 0)) == os.path.getsize(target)
+                        and os.path.getsize(target) > 0):
+                    return target
+        except Exception:
+            pass
+        # Existing installs from older connector releases have no completion
+        # manifest. If their account-specific terminal is still running, never
+        # delete its directory underneath the live process during an upgrade.
+        # Adopt it in place, record its verified executable footprint, and let the
+        # broker IPC readiness checks decide whether it is usable.
         if os.path.isfile(target):
-            return target
-        os.makedirs(slot, exist_ok=True)
+            try:
+                psutil_module = ensure_package("psutil", "psutil")
+                wanted = os.path.normcase(os.path.abspath(target))
+                running = False
+                for proc in psutil_module.process_iter(["exe"]):
+                    try:
+                        exe = proc.info.get("exe")
+                        if exe and os.path.normcase(os.path.abspath(exe)) == wanted:
+                            running = True
+                            break
+                    except Exception:
+                        continue
+                if running:
+                    manifest = {"source_executable": os.path.basename(base),
+                                "executable_size": os.path.getsize(target),
+                                "prepared_at": time.time(), "copy_format": 1,
+                                "adopted_existing_running_terminal": True}
+                    atomic_write(marker, json.dumps(manifest, separators=(",", ":")).encode("utf-8"))
+                    log.info("adopted existing running account-isolated MT5 terminal for account %s", account_id)
+                    return target
+            except Exception as exc:
+                log.warning("could not safely inspect an existing MT5 terminal copy: %s", _safe_diagnostic(exc))
         srcdir = os.path.dirname(base)
+        staging = slot + ".staging-" + uuid.uuid4().hex
         try:
             def ignore(directory, names):
                 skip = {"logs", "bases", "tester", "profiles", "cache", "config"}
                 return [n for n in names if n.lower() in {x.lower() for x in skip}]
-            shutil.copytree(srcdir, slot, dirs_exist_ok=True, ignore=ignore)
-            if not os.path.isfile(target):
-                raise FileNotFoundError(target)
-            log.info("isolated MT5 terminal prepared for account %s", account_id)
+            shutil.copytree(srcdir, staging, ignore=ignore)
+            staged_target = os.path.join(staging, os.path.basename(base))
+            if not os.path.isfile(staged_target) or os.path.getsize(staged_target) <= 0:
+                raise FileNotFoundError(staged_target)
+            manifest = {"source_executable": os.path.basename(base),
+                        "executable_size": os.path.getsize(staged_target),
+                        "prepared_at": time.time(), "copy_format": 1}
+            with open(os.path.join(staging, ".gs_terminal_copy_complete.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f, separators=(",", ":"))
+                f.flush(); os.fsync(f.fileno())
+            # Replace only after the full copy and marker are durable. If a prior
+            # interrupted copy exists, remove it and rebuild rather than reusing it.
+            if os.path.isdir(slot):
+                shutil.rmtree(slot)
+            os.rename(staging, slot)
+            log.info("isolated MT5 terminal prepared and verified for account %s", account_id)
             return target
         except Exception as e:
-            log.error("cannot create isolated MT5 terminal for %s: %s", account_id, e)
+            try:
+                if os.path.isdir(staging):
+                    shutil.rmtree(staging, ignore_errors=True)
+            except Exception:
+                pass
+            log.error("cannot create account-isolated MT5 terminal for %s: %s", account_id, _safe_diagnostic(e))
             raise RuntimeError("account-isolated MT5 terminal could not be prepared; refusing shared-terminal login")
+    def _persist_engine_config(self):
+        """Publish the already-validated BOT config for local account workers.
+
+        Account subprocesses must not independently call Render during startup;
+        a transient Render/TLS timeout must not prevent them from publishing liveness.
+        """
+        if not isinstance(self.engine_cfg, dict):
+            return
+        path = os.path.join(self.dir, "engine_config.json")
+        atomic_write(path, json.dumps(self.engine_cfg, separators=(",", ":")).encode("utf-8"))
+
+    def _start_log_replication(self):
+        """Run log upload outside the lease-renewal/heartbeat critical path."""
+        if not self._log_upload_lock.acquire(False):
+            return
+        def run_upload():
+            try:
+                self._replicate_connector_logs()
+            except Exception as exc:
+                log.warning("background log replication deferred: %s", _safe_diagnostic(exc))
+            finally:
+                self._log_upload_lock.release()
+        threading.Thread(target=run_upload, name="GS-LogUpload", daemon=True).start()
+
     def _heartbeat(self, diagnostic_only=False):
         # Child account workers each run in a separate OS process because the MT5
         # package has process-global terminal state. Never renew a lease from a dead,
@@ -1168,18 +1365,30 @@ class Connector:
             alive = proc.poll() is None
             st = self._read_status(aid)
             fresh = False
+            pid_matches = False
             if alive and st:
                 try:
                     status_ts = float(st.get("connector_status_ts", 0))
                     status_pid = int(st.get("worker_pid", 0))
-                    fresh = (status_pid == int(proc.pid) and 0 <= now_local - status_ts <= 15 and status_ts <= now_local + 5)
+                    pid_matches = status_pid == int(proc.pid)
+                    fresh = (pid_matches and 0 <= now_local - status_ts <= 30 and status_ts <= now_local + 5)
                 except (TypeError, ValueError):
                     fresh = False
-            if fresh:
+                    pid_matches = False
+            # Lease liveness and broker-snapshot freshness are deliberately separate.
+            # A live child with a matching PID continues to hold its lease while its
+            # MT5 snapshot is stale; stale telemetry is never uploaded. This prevents
+            # a slow IPC call or a delayed status write from causing an unsafe lease
+            # handover and a 403 on the still-running account worker. _spawn_account()
+            # independently restarts a genuinely stalled child and refuses duplicates
+            # if the old process cannot be stopped.
+            startup_age = time.time() - float(self.runner_started_at.get(aid, now_local))
+            if _lease_hold_eligible(alive, pid_matches, not bool(st), startup_age):
                 holding.append(aid)
+            if fresh:
                 accounts.append(st)
             elif alive:
-                log.warning("account worker %s is alive but its status heartbeat is stale; lease will not be renewed", aid)
+                log.warning("account worker %s is alive but its broker snapshot is stale; lease retained, telemetry skipped", aid)
 
             # Drain only events belonging to a live account worker with a fresh status.
             # Do not mark them sent until the Render heartbeat request succeeds.
@@ -1197,17 +1406,14 @@ class Connector:
                     log.warning("could not collect events for account %s: %s", aid, e)
 
         wi = self.worker_info()
-        # Persist every newly observed local line to the durable spool before network I/O;
-        # if Render is unreachable, the queued records survive and are retried later.
-        try: self._replicate_connector_logs()
-        except Exception as exc: log.warning("log spooling deferred: %s", _safe_diagnostic(exc))
+        # Log upload must never delay the account-lease heartbeat.
+        self._start_log_replication()
         heartbeat_started = time.monotonic()
         r = self.client.call("POST", "/api/v1/workers/heartbeat", dict(version=VERSION, holding=holding, accounts=accounts,
                         events=events, worker_info=wi, draining=wi.get("draining", False)), timeout=30)
         heartbeat_latency_ms = round((time.monotonic() - heartbeat_started) * 1000.0, 1)
-        if not isinstance(r, dict) or "server_time" not in r:
-            raise RuntimeError("BOT heartbeat endpoint returned an invalid acknowledgement")
-        self.server_time = r["server_time"]
+        acknowledged_server_time = validate_heartbeat_ack(r, self.cfg.get("worker_id"))
+        self.server_time = acknowledged_server_time
         if diagnostic_only:
             self.set_runtime(last_heartbeat=time.time(), last_heartbeat_latency_ms=heartbeat_latency_ms)
         else:
@@ -1231,6 +1437,7 @@ class Connector:
             refreshed_config = self.client.call("GET", "/api/v1/engine/config")
             validate_backend_contract(refreshed_config)
             self.engine_cfg = refreshed_config
+            self._persist_engine_config()
         return r
     def auto_enroll(self):
         requested_capacity = max(1, int(resource_report(self.dir, len(self.runners)).get("effective_capacity", 1)))
@@ -1269,7 +1476,7 @@ class Connector:
             alive = (proc.poll() is None) if proc is not None else process_is_running(st.get("worker_pid"))
             try:
                 fresh = (alive and int(st.get("worker_pid", 0)) > 0
-                         and 0 <= now_local - float(st.get("connector_status_ts", 0)) <= 15)
+                         and 0 <= now_local - float(st.get("connector_status_ts", 0)) <= 30)
             except (TypeError, ValueError):
                 fresh = False
             if fresh:
@@ -1294,7 +1501,8 @@ class Connector:
             try:
                 if not os.path.isfile(path): continue
                 st = os.stat(path); inode = str(getattr(st, "st_ino", 0) or (str(st.st_ctime_ns) if hasattr(st, "st_ctime_ns") else int(st.st_ctime)))
-                row = db.execute("SELECT inode,offset FROM log_offsets WHERE path=?", (path,)).fetchone()
+                with self.store.lock:
+                    row = db.execute("SELECT inode,offset FROM log_offsets WHERE path=?", (path,)).fetchone()
                 offset = int(row[1]) if row and row[0] == inode else 0
                 if offset > st.st_size: offset = 0
                 with open(path, "rb") as f:
@@ -1311,21 +1519,28 @@ class Connector:
                         source = "connector" if os.path.dirname(path) == self.dir else "account:" + os.path.basename(os.path.dirname(path))[:48]
                         seq = "%s:%s:%s:%s" % (source, os.path.basename(path), inode, start)
                         eid = hashlib.sha256((str(self.cfg.get("installation_id", ""))+"\0"+seq).encode()).hexdigest()
-                        db.execute("INSERT OR IGNORE INTO log_outbox(event_id,source,seq,content,ts,sent) VALUES(?,?,?,?,?,0)",
-                                   (eid, source, seq, line, st.st_mtime))
+                        with self.store.lock:
+                            db.execute("INSERT OR IGNORE INTO log_outbox(event_id,source,seq,content,ts,sent) VALUES(?,?,?,?,?,0)",
+                                       (eid, source, seq, line, st.st_mtime))
+                            db.commit()
                     new_offset = f.tell()
-                db.execute("INSERT OR REPLACE INTO log_offsets(path,inode,offset) VALUES(?,?,?)", (path,inode,new_offset))
-                db.commit()
+                with self.store.lock:
+                    db.execute("INSERT OR REPLACE INTO log_offsets(path,inode,offset) VALUES(?,?,?)", (path,inode,new_offset))
+                    db.commit()
             except Exception as exc:
                 log.warning("log spool failed for %s: %s", os.path.basename(path), _safe_diagnostic(exc))
         try:
-            rows = db.execute("SELECT event_id,source,seq,content,ts FROM log_outbox WHERE sent=0 ORDER BY rowid LIMIT 60").fetchall()
+            with self.store.lock:
+                rows = db.execute("SELECT event_id,source,seq,content,ts FROM log_outbox WHERE sent=0 ORDER BY rowid LIMIT 60").fetchall()
             if rows:
                 payload = {"events": [{"event_id":r[0],"source":r[1],"seq":r[2],"content":r[3],"ts":r[4]} for r in rows]}
-                result = self.client.call("POST", "/api/v1/workers/logs/batch", payload, timeout=30)
+                saved = self.secrets.load() or {}
+                client = BackendClient(self.cfg.get("url", BOT_URL), saved.get("worker_token"))
+                result = client.call("POST", "/api/v1/workers/logs/batch", payload, timeout=(4, 6))
                 acked = set(result.get("accepted_event_ids", []))
                 if acked:
-                    db.executemany("DELETE FROM log_outbox WHERE event_id=?", [(x,) for x in acked]); db.commit()
+                    with self.store.lock:
+                        db.executemany("DELETE FROM log_outbox WHERE event_id=?", [(x,) for x in acked]); db.commit()
         except Exception as exc:
             log.warning("connector log batch remains queued for retry: %s", _safe_diagnostic(exc))
 
@@ -1445,19 +1660,53 @@ class Connector:
         aid = str(assignment["account_id"])
         if self._identity_owned_by_other_local_worker(aid, assignment):
             return
+        existing_proc = self.runners.get(aid)
+        if existing_proc is not None and existing_proc.poll() is not None:
+            now_ts = time.time()
+            if now_ts < float(self.runner_restart_after.get(aid, 0)):
+                return
+            attempts = int(self.runner_restart_attempts.get(aid, 0)) + 1
+            self.runner_restart_attempts[aid] = attempts
+            base_delay = min(120, 10 * (2 ** min(attempts - 1, 4)))
+            delay = max(1, int(base_delay * (0.8 + secrets.randbelow(401) / 1000.0)))
+            self.runner_restart_after[aid] = now_ts + delay
+            log.warning("account worker %s exited with code %s; controlled restart attempt %s (next retry in %ss)",
+                        aid, existing_proc.returncode, attempts, delay)
+            self.runners.pop(aid, None)
+            self.runner_started_at.pop(aid, None)
         if aid in self.runners and self.runners[aid].poll() is None:
             st = self._read_status(aid) or {}
             proc = self.runners[aid]
+            now_ts = time.time()
+            stalled = False
+            status_age = -1.0
+            progress_age = -1.0
             try:
+                status_age = now_ts - float(st.get("connector_status_ts", 0))
                 fresh = (int(st.get("worker_pid", 0)) == int(proc.pid)
-                         and 0 <= time.time() - float(st.get("connector_status_ts", 0)) <= 15)
+                         and 0 <= status_age <= 45)
+                progress_ts = float(st.get("runner_progress_ts", st.get("connector_status_ts", 0)) or 0)
+                progress_age = now_ts - progress_ts if progress_ts > 0 else status_age
             except (TypeError, ValueError):
-                fresh = False
-            age = time.time() - float(self.runner_started_at.get(aid, time.time()))
-            if fresh or (not st and age < 30):
+                fresh, progress_age, stalled = False, 1e9, True
+            age = now_ts - float(self.runner_started_at.get(aid, now_ts))
+            stalled = stalled or progress_age > float(os.environ.get("GS_WORKER_PROGRESS_TIMEOUT", "210"))
+            if (fresh and not stalled) or (not st and age < WORKER_STARTUP_GRACE_SECONDS):
+                self.runner_restart_attempts[aid] = 0
+                self.runner_restart_after.pop(aid, None)
                 self._write_assignment(aid, assignment)
                 return
-            log.warning("account worker %s has stale/missing status; restarting isolated worker", aid)
+            now_ts = time.time()
+            if now_ts < float(self.runner_restart_after.get(aid, 0)):
+                return
+            attempts = int(self.runner_restart_attempts.get(aid, 0)) + 1
+            self.runner_restart_attempts[aid] = attempts
+            base_delay = min(120, 10 * (2 ** min(attempts - 1, 4)))
+            delay = max(1, int(base_delay * (0.8 + secrets.randbelow(401) / 1000.0)))
+            self.runner_restart_after[aid] = now_ts + delay
+            log.warning("account worker %s is %s (status_age=%.1fs, progress_age=%.1fs); controlled restart attempt %s (next retry in %ss)",
+                        aid, "stalled" if stalled else "stale/missing", status_age if "status_age" in locals() else -1,
+                        progress_age if "progress_age" in locals() else -1, attempts, delay)
             old_proc = proc
             self._stop_account(aid)
             if old_proc.poll() is None:
@@ -1466,13 +1715,24 @@ class Connector:
                 return
         adir = self._account_dir(aid)
         # If the coordinator restarted and an account child survived, stop it cleanly
-        # before starting a replacement. Never create two MT5 sessions for one account.
+        # before measuring free capacity. Otherwise the orphan's fresh status file can
+        # count itself as an active slot and permanently block its own replacement on
+        # a low-RAM host. Never create two MT5 sessions for one account.
         status = self._read_status(aid)
         if status and process_is_running(status.get("worker_pid")):
             self._stop_account(aid)
             status = self._read_status(aid)
             if status and process_is_running(status.get("worker_pid")):
                 log.error("account %s old worker did not stop; refusing duplicate worker", aid)
+                return
+        # Re-admission is subject to the same measured RAM/disk/CPU gate as a first
+        # launch. A persisted assignment is not proof that the host still has capacity.
+        if aid not in self.runners:
+            active_now = self._active_account_count()
+            capacity_now = resource_report(self.dir, active_now)
+            if not _capacity_allows_new_worker(active_now, int(capacity_now.get("effective_capacity", 0))):
+                log.info("account %s remains queued: measured capacity is %s active / %s safe slots",
+                         aid, active_now, capacity_now.get("effective_capacity", 0))
                 return
         try: os.remove(os.path.join(adir, "stop"))
         except FileNotFoundError: pass
@@ -1504,8 +1764,16 @@ class Connector:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system() == "Windows" else 0
         proc = subprocess.Popen(cmd, env=env, creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.runners[aid] = proc
-        self.runner_started_at[aid] = time.time()
+        started = time.time()
+        self.runner_started_at[aid] = started
         self._write_assignment(aid, assignment)
+        provisional = {"account_id": aid, "worker_pid": int(proc.pid), "connector_status_ts": started,
+                       "connector_version": VERSION, "runner_state": "starting",
+                       "snapshot_stale": True, "worker_starting": True}
+        try:
+            atomic_write(self._status_path(aid), json.dumps(provisional, separators=(",", ":")).encode("utf-8"))
+        except Exception as status_exc:
+            log.warning("could not publish startup liveness for account %s: %s", aid, _safe_diagnostic(status_exc))
         log.info("started isolated account worker %s (pid=%s)", aid, proc.pid)
     def _write_assignment(self, aid, assignment):
         path = os.path.join(self._account_dir(aid), "assignment.json")
@@ -1606,6 +1874,7 @@ class Connector:
                 cfg = self.client.call("GET", "/api/v1/engine/config", timeout=15)
                 validate_backend_contract(cfg)
                 self.engine_cfg = cfg
+                self._persist_engine_config()
                 self.set_runtime(stage="engine_ready", stage_detail="BOT API and engine compatibility verified", last_error=None)
                 log.info("BOT API capability contract verified: server BOT %s / protocol %s / schema %s",
                          cfg.get("bot_version"), BOT_ENGINE_PROTOCOL_REQUIRED, BACKEND_CONFIG_SCHEMA_REQUIRED)
@@ -1645,7 +1914,6 @@ class Connector:
             delay = HEARTBEAT_SECONDS
             try:
                 self.set_runtime(stage="heartbeat_pending", stage_detail="Sending worker heartbeat")
-                self.retry_command_results()
                 r = self._heartbeat()
                 saved_issue = self.store.kv_get("connector_issue")
                 if isinstance(saved_issue, dict) and saved_issue.get("status") == "ACTIVE":
@@ -1654,7 +1922,15 @@ class Connector:
                 backoff = 5
                 assigned = {str(a["account_id"]): a for a in (r.get("assignments") or [])}
                 for aid, a in assigned.items():
+                    before = self.runners.get(aid)
+                    before_pid = before.pid if before is not None and before.poll() is None else None
                     self._spawn_account(a)
+                    after = self.runners.get(aid)
+                    after_pid = after.pid if after is not None and after.poll() is None else None
+                    if after_pid is not None and after_pid != before_pid:
+                        # Stagger terminal startup so several MT5 IPC sessions are not
+                        # launched simultaneously on a memory-constrained Windows PC.
+                        break
                 known = set(self.runners)
                 try: known.update(os.listdir(self._account_dirs()))
                 except Exception: pass
@@ -1708,7 +1984,11 @@ def _account_worker_main_impl(account_id, root_dir, account_dir, terminal=None):
     except Exception: pass
     conn.cfg = root_cfg
     conn.client = BackendClient(root_cfg["url"], token)
-    conn.engine_cfg = conn.client.call("GET", "/api/v1/engine/config")
+    engine_config_path = os.path.join(root_dir, "engine_config.json")
+    if not os.path.isfile(engine_config_path):
+        raise RuntimeError("validated BOT engine_config.json is missing; coordinator must finish backend handshake before assigning workers")
+    with open(engine_config_path, "r", encoding="utf-8") as engine_file:
+        conn.engine_cfg = json.load(engine_file)
     validate_backend_contract(conn.engine_cfg)
     conn.server_time = time.time()
     conn.store = StateStore(os.path.join(account_dir, "state.db"))
@@ -1717,11 +1997,23 @@ def _account_worker_main_impl(account_id, root_dir, account_dir, terminal=None):
     command_path = os.path.join(account_dir, "commands.json")
     status_path = os.path.join(account_dir, "status.json")
     stop_path = os.path.join(account_dir, "stop")
+    runner = None
+    retry_stop = threading.Event()
+    retry_thread = None
     try:
         assignment = json.load(open(assignment_path, encoding="utf-8"))
         runner = AccountRunner(conn, assignment)
         runner.apply(assignment, assignment.get("_server_time", time.time()))
         runner.start()
+        def retry_results_loop():
+            while not retry_stop.is_set():
+                try:
+                    conn.retry_command_results()
+                except Exception as retry_exc:
+                    log.warning("command-result retry deferred: %s", _safe_diagnostic(retry_exc))
+                retry_stop.wait(4.0)
+        retry_thread = threading.Thread(target=retry_results_loop, name="GS-CommandResultRetry", daemon=True)
+        retry_thread.start()
         while True:
             if os.path.exists(stop_path):
                 try: os.remove(stop_path)
@@ -1754,23 +2046,31 @@ def _account_worker_main_impl(account_id, root_dir, account_dir, terminal=None):
             except Exception as e:
                 log.warning("account %s command queue error: %s", account_id, e)
             try:
-                snap = runner.engine.snapshot() if runner.engine else {"account_id": account_id, "mt5_connected": False,
-                        "entry_block": runner.state, "connector_version": VERSION}
+                snap = (runner.engine.snapshot_fast() if runner.engine and hasattr(runner.engine, "snapshot_fast")
+                        else runner.engine.snapshot() if runner.engine else {"account_id": account_id, "mt5_connected": False,
+                        "entry_block": runner.state, "connector_version": VERSION})
                 snap["account_id"] = account_id
                 snap["connector_version"] = VERSION
                 snap["connector_issue"] = runner.issue
                 snap["broker_readiness"] = runner.broker_readiness
+                snap["runner_state"] = runner.state
+                snap["runner_progress_ts"] = runner.progress_ts
                 snap["connector_status_ts"] = time.time()
                 snap["worker_pid"] = os.getpid()
                 tmp = status_path + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f: json.dump(snap, f, default=str)
                 os.replace(tmp, status_path)
-                conn.retry_command_results()
             except Exception as e:
                 log.warning("account %s status update failed: %s", account_id, e)
             time.sleep(1)
-        runner.stop(); runner.join(timeout=15)
     finally:
+        retry_stop.set()
+        if runner is not None:
+            runner.stop()
+            if runner.is_alive():
+                runner.join(timeout=15)
+        if retry_thread is not None:
+            retry_thread.join(timeout=2)
         try: conn.store.c.close()
         except Exception: pass
 
@@ -1863,6 +2163,20 @@ def _system_resource_metrics(root):
         metrics["system_drive"] = None
     return metrics
 
+
+def _lease_hold_eligible(process_alive, pid_matches, status_missing, startup_age_seconds):
+    """Keep a live, PID-matched child leased while broker telemetry is temporarily stale."""
+    if not process_alive:
+        return False
+    if pid_matches:
+        return True
+    return bool(status_missing and 0 <= float(startup_age_seconds) <= WORKER_STARTUP_GRACE_SECONDS)
+
+
+def _capacity_allows_new_worker(active_workers, effective_capacity):
+    """Apply measured admission capacity equally to first starts and restarts."""
+    return max(0, int(active_workers)) < max(0, int(effective_capacity))
+
 def resource_report(root, active_accounts=0):
     """Estimate safe concurrent MT5 account capacity from measured local resources.
 
@@ -1935,6 +2249,32 @@ def resource_report(root, active_accounts=0):
             "available_account_slots": max(0, int(effective_capacity) - active_accounts),
             "draining": bool(draining), "resource_policy": "low-resource-adaptive-v3",
             "ram_reserve_bytes": reserve_ram, "ram_per_account_estimate_bytes": ram_per_account}
+
+def resource_capacity_blocker(report):
+    """Explain why no additional account can safely be placed on this PC."""
+    if not isinstance(report, dict) or int(report.get("available_account_slots", 0) or 0) > 0:
+        return None
+    if platform.system() == "Windows" and not find_terminals():
+        return "No Exness MT5 desktop terminal was found. Install the official Exness MT5 terminal; you do not need to log in manually."
+    if platform.system() == "Windows" and os.environ.get("GS_MT5_API_READY") == "0":
+        return "The MetaTrader5 Python API is not ready. Repair the connector installation before assigning accounts."
+    ram = report.get("available_ram_bytes")
+    required_ram = int(report.get("ram_reserve_bytes") or 0) + int(report.get("ram_per_account_estimate_bytes") or 0)
+    if ram is not None and int(ram) < required_ram:
+        return ("Insufficient free RAM for another isolated MT5 account worker: %.2f GiB available; "
+                "approximately %.2f GiB is required including the Windows safety reserve. "
+                "Close other applications or use a PC with more free memory."
+                % (int(ram) / (1024 ** 3), required_ram / (1024 ** 3)))
+    free_disk = int(report.get("free_disk_bytes") or 0)
+    if free_disk and report.get("estimated_disk_slots", 0) == 0:
+        return "Insufficient free disk space for another isolated MT5 terminal copy; free disk space before assigning another account."
+    cpu = report.get("cpu_percent")
+    if cpu is not None and float(cpu) >= 90:
+        return "CPU usage is too high for a new MT5 account worker. Wait for system load to fall."
+    if report.get("draining"):
+        return "This computer is at its safe account capacity. Existing workers remain protected; no new account will be assigned."
+    return "No safe MT5 account slot is currently available on this computer."
+
 
 def find_terminals():
     """Find MT5 in common broker, MetaQuotes, Program Files and explicit locations."""
@@ -2012,14 +2352,14 @@ def provision_mt5():
 def _startup_command():
     """Build the exact per-user logon command for source and frozen installs."""
     if getattr(sys, "frozen", False):
-        argv = [sys.executable, "desktop"]
+        argv = [sys.executable, "run"]
     else:
         py = sys.executable
         if py.lower().endswith("python.exe"):
             candidate = py[:-10] + "pythonw.exe"
             if os.path.isfile(candidate):
                 py = candidate
-        argv = [py, os.path.abspath(__file__), "desktop"]
+        argv = [py, os.path.abspath(__file__), "run"]
     return subprocess.list2cmdline(argv)
 
 
@@ -2128,8 +2468,10 @@ def startup(install):
 # SECTION 8A - Windows desktop shell (notification-area app; no persistent window)
 # =============================================================================
 def _first_run_enrollment_dialog(connector):
-    """Connect directly to the configured BOT Render service without a key prompt."""
-    if connector.cfg.get("url") and connector.secrets.load().get("worker_token"):
+    """Require an owner-issued key for first-time connector enrollment."""
+    existing_secrets = connector.secrets.load() or {}
+    if (connector.cfg.get("url") and existing_secrets.get("worker_token")
+            and existing_secrets.get("enrollment_key")):
         if platform.system() == "Windows":
             try: startup(True)
             except Exception as exc: log.warning("could not repair Windows startup registration: %s", exc)
@@ -2139,6 +2481,18 @@ def _first_run_enrollment_dialog(connector):
         log.error("BOT URL must use HTTPS")
         return False
     try:
+        saved = connector.secrets.load() or {}
+        if not saved.get("enrollment_key"):
+            import tkinter as tk
+            from tkinter import simpledialog, messagebox
+            root = tk.Tk(); root.withdraw()
+            key = simpledialog.askstring("Gold Scalper AI — Secure Enrollment",
+                "Enter the owner-issued Windows connector enrollment key:", show="•", parent=root)
+            root.destroy()
+            if not key or len(key.strip()) < 32:
+                raise RuntimeError("A valid owner-issued enrollment key is required")
+            saved["enrollment_key"] = key.strip()
+            connector.secrets.save(saved)
         connector.enroll(url)
         if platform.system() == "Windows":
             try: startup(True)
@@ -2418,9 +2772,10 @@ def desktop_app():
         try: active = c._active_account_count()
         except Exception: active = 0
         vars_["worker"].set("%s active / %s assigned" % (active, rt.get("assigned_accounts", 0)))
+        capacity_report = None
         try:
-            cap = resource_report(c.dir, active)
-            vars_["capacity"].set("%s total slots • %s free • %s" % (cap.get("effective_capacity"), cap.get("available_account_slots"), "draining" if cap.get("draining") else "accepting"))
+            capacity_report = resource_report(c.dir, active)
+            vars_["capacity"].set("%s total slots • %s free • %s" % (capacity_report.get("effective_capacity"), capacity_report.get("available_account_slots"), "draining" if capacity_report.get("draining") else "accepting"))
         except Exception as exc: vars_["capacity"].set("Unavailable: " + _safe_diagnostic(exc, 120))
         vars_["version"].set(VERSION)
         for item in tree.get_children(): tree.delete(item)
@@ -2446,6 +2801,9 @@ def desktop_app():
         if isinstance(central_issue, dict) and central_issue.get("status") == "ACTIVE": messages.append(str(central_issue.get("message", central_issue.get("category"))))
         messages.extend(account_issues)
         if rt.get("last_error"): messages.append(str(rt["last_error"]))
+        if not messages and capacity_report:
+            capacity_issue = resource_capacity_blocker(capacity_report)
+            if capacity_issue: messages.append(capacity_issue)
         issue_var.set("\n".join(messages) if messages else "No active connector errors reported. A successful BOT heartbeat confirms the computer is registered and communicating; each MT5 account must still show CONNECTED before it can trade.")
         try:
             with open(os.path.join(c.dir, "connector.log"), "r", encoding="utf-8", errors="replace") as f:
@@ -2479,7 +2837,7 @@ def desktop_app():
 # SECTION 8 - self-test (simulated broker; the strategy slots are stubbed ONLY here)
 # =============================================================================
 def selftest():
-    global _system_resource_metrics, find_terminals
+    global _system_resource_metrics, find_terminals, ensure_package, _hide_terminal_windows_for_path
     # Deterministic test mode: production uses the asynchronous manager by default.
     _bot_engine.SUP_DEFAULTS["async_management"] = False
     global original_raw_score, original_confidence, original_dynamic_sl_tp, original_lot_for_entry, original_add_position_ok, _TIERS
@@ -2490,9 +2848,29 @@ def selftest():
         print(("PASS " if cond else "FAIL ") + name)
         if not cond: fails.append(name)
     check("live bridge constants are bound from the BOT engine", MAGIC == _bot_engine.MAGIC and POLL_DELAY == _bot_engine.POLL_DELAY and HEARTBEAT_SECONDS >= 1.0)
+    # A blocked position-manager thread must never be mistaken for a clean stop:
+    # AccountRunner defers MT5 shutdown until its isolated process can exit.
+    class _StuckManagerThread:
+        def __init__(self): self.alive, self.join_timeouts = True, []
+        def is_alive(self): return self.alive
+        def join(self, timeout=None): self.join_timeouts.append(timeout)
+    _stop_root = tempfile.mkdtemp(prefix="gs-stop-fence-")
+    _stop_engine = AccountEngine(SimBroker(), StateStore(os.path.join(_stop_root, "state.db")),
+                                 "stop-fence", "demo", "BOSSMODE98", {"async_management": False})
+    _stuck_manager = _StuckManagerThread()
+    _stop_engine._management_thread = _stuck_manager
+    _stop_deferred = (_stop_engine.stop() is False and _stop_engine._management_thread is _stuck_manager
+                      and bool(_stuck_manager.join_timeouts))
+    _stuck_manager.alive = False
+    _stop_completed = (_stop_engine.stop() is True and _stop_engine._management_thread is None)
+    check("MT5 shutdown is deferred while position-management thread is still active", _stop_deferred)
+    check("MT5 shutdown becomes eligible after position-management thread stops", _stop_completed)
+    shutil.rmtree(_stop_root, ignore_errors=True)
     check("startup diagnostics redact secrets and remain available before GUI startup",
           "[REDACTED]" in _safe_diagnostic("token=private-value") and callable(_startup_error_dialog))
-    _startup_test_command = subprocess.list2cmdline([r"C:\Program Files\Gold Scalper AI\GoldScalperAI_Connector.exe", "desktop"])
+    check("Windows logon startup launches the connector headlessly in background mode",
+          _startup_command().rstrip().endswith("run"))
+    _startup_test_command = subprocess.list2cmdline([r"C:\Program Files\Gold Scalper AI\GoldScalperAI_Connector.exe", "run"])
     _startup_test_vbs = _startup_vbs_contents(_startup_test_command)
     check("Windows startup fallback safely quotes executable paths with spaces",
           'GoldScalperAI_Connector.exe' in _startup_test_vbs and 'gsShell.Run ' in _startup_test_vbs and _startup_test_vbs.endswith("\r\n"))
@@ -2512,8 +2890,13 @@ def selftest():
     _legacy_contract = {"bot_version": "5.9.0", "version": 1,
                        "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED,
                        "hash": "0123456789abcdef"}
-    check("legacy protocol-1 BOT without optional capability list remains compatible",
-          validate_backend_contract(_legacy_contract))
+    _legacy_contract_rejected = False
+    try:
+        validate_backend_contract(_legacy_contract)
+    except RuntimeError:
+        _legacy_contract_rejected = True
+    check("legacy BOT without heartbeat-ack-v2 capability is rejected before going online",
+          _legacy_contract_rejected)
     _contract_rejected = False
     try:
         validate_backend_contract(dict(_contract_good, capabilities=["worker_register_v1"]))
@@ -2526,7 +2909,38 @@ def selftest():
     except RuntimeError:
         _protocol_rejected = True
     check("breaking connector protocol is rejected safely", _protocol_rejected)
+    _good_hb_ack = {"server_time": 1700000000, "worker_id": "worker-test", "lease_ttl_seconds": 90,
+                    "assignments": [], "commands": []}
+    check("heartbeat acknowledgement validates exact worker identity and complete payload",
+          validate_heartbeat_ack(_good_hb_ack, "worker-test") == 1700000000.0)
+    _bad_hb_ack_rejected = False
+    try:
+        validate_heartbeat_ack(dict(_good_hb_ack, worker_id="another-worker"), "worker-test")
+    except RuntimeError:
+        _bad_hb_ack_rejected = True
+    check("heartbeat acknowledgement from another worker is rejected", _bad_hb_ack_rejected)
+    check("live PID-matched worker retains lease while broker snapshot is stale",
+          _lease_hold_eligible(True, True, False, 240) is True)
+    check("slow MT5 startup without a status file retains lease within bounded startup grace",
+          _lease_hold_eligible(True, False, True, 120) is True and
+          _lease_hold_eligible(True, False, True, WORKER_STARTUP_GRACE_SECONDS + 1) is False)
+    check("dead or PID-mismatched worker cannot retain lease indefinitely",
+          _lease_hold_eligible(False, True, False, 90) is False and
+          _lease_hold_eligible(True, False, False, 90) is False)
+    check("account startup grace is bounded and long enough for MT5 IPC recovery",
+          120 <= WORKER_STARTUP_GRACE_SECONDS <= 300)
+    check("new worker admission gate applies equally to persisted-assignment restarts",
+          _capacity_allows_new_worker(0, 1) is True and
+          _capacity_allows_new_worker(1, 1) is False and
+          _capacity_allows_new_worker(1, 0) is False)
     check("confidence-aware equity tiers", original_equity_tier(3.99, 7) == (0.01, 2) and original_equity_tier(4, 6) == (0.01, 3) and original_equity_tier(249.99, 6) == (0.06, 12) and original_equity_tier(250, 6) == (0.10, 14))
+    _required_gold_symbols = {"XAUUSD", "XAUUSDm", "XAUUSDc", "XAUUSDr", "XAUUSD.a", "XAUUSD.ecn", "GOLD"}
+    check("configured Exness gold symbol variants are supported", _required_gold_symbols.issubset(set(_bot_engine.SYMBOL_ORDER)))
+    _entry_code = _bot_engine.AccountEngine.try_entry.__code__
+    check("original equity-tier position limit is not confidence-gated",
+          "confidence_position_limit" not in _entry_code.co_names and
+          "tier_max_pos" in _entry_code.co_varnames and
+          original_equity_tier(9.99, 0)[1] == original_equity_tier(9.99, 10)[1] == 3)
     _identity_creds = {"login": "123456", "server": "Broker-Live"}
     _identity_good = {"login": "123456", "server": "broker-live", "mode": "live", "connected": True, "trade_allowed": True}
     _identity_bad_login = dict(_identity_good, login="999999")
@@ -2585,8 +2999,9 @@ def selftest():
                              {"bid": 3000.00, "ask": 3000.00},
                              {"bid": 3000.00, "ask": 3000.00}],
                    "confidence": 6, "n": 0}
+    _spread_result = original_dynamic_sl_tp("BUY", _spread_ctx)
     check("MQL5 spread-to-USD conversion parity ($0.20 spread)",
-          original_dynamic_sl_tp("BUY", _spread_ctx) == (3.0, 3.02))
+          abs(_spread_result[0] - 3.0) < 1e-10 and abs(_spread_result[1] - 3.024) < 1e-10)
     check("original tick momentum weighting", original_raw_score([{'bid':2000.0,'ask':2000.2},{'bid':2000.1,'ask':2000.3},{'bid':2000.2,'ask':2000.4}], 2000.0) == 10.0)
     check("<3 ticks -> BUY/6", momentum_signal([1, 2], 1) == ("BUY", 6))
     check("broker direction permissions: full/long-only/short-only/close-only",
@@ -2616,6 +3031,86 @@ def selftest():
     try: _mt5_probe._send({"action": 1})
     except UnknownOutcome: _ambiguous_mt5 = True
     check("MT5 timeout retcode is treated as unknown outcome, never ordinary rejection", _ambiguous_mt5)
+    class _PositionsErrorMT5:
+        def positions_get(self, **kwargs): return None
+        def last_error(self): return (-10005, "IPC timeout")
+    _positions_probe = MT5Broker.__new__(MT5Broker)
+    _positions_probe.mt5 = _PositionsErrorMT5()
+    _positions_error_is_unknown = False
+    try:
+        _positions_probe.positions("XAUUSDm")
+    except ConnectionError as _positions_exc:
+        _positions_error_is_unknown = "UNKNOWN, not flat" in str(_positions_exc)
+    check("MT5 positions_get IPC failure is UNKNOWN, never misreported as a flat account", _positions_error_is_unknown)
+    # Simulate an interrupted terminal copy: an executable exists, but the
+    # completion manifest is absent. The connector must rebuild, not trust it.
+    _tmp_terminal_root = tempfile.mkdtemp()
+    _source_terminal_dir = os.path.join(_tmp_terminal_root, "source")
+    os.makedirs(_source_terminal_dir, exist_ok=True)
+    _source_terminal = os.path.join(_source_terminal_dir, "terminal64.exe")
+    with open(_source_terminal, "wb") as _f: _f.write(b"verified-terminal-binary")
+    _old_mt5_path = os.environ.get("MT5_PATH")
+    _old_platform_system = platform.system
+    _old_find_terminals = find_terminals
+    try:
+        os.environ["MT5_PATH"] = _source_terminal
+        platform.system = lambda: "Windows"
+        find_terminals = lambda: [_source_terminal]
+        _copy_probe = Connector.__new__(Connector)
+        _copy_probe.dir = os.path.join(_tmp_terminal_root, "connector-data")
+        _partial_slot = os.path.join(_copy_probe._account_dir("atomic-copy-test"), "terminal")
+        os.makedirs(_partial_slot, exist_ok=True)
+        with open(os.path.join(_partial_slot, "terminal64.exe"), "wb") as _f: _f.write(b"partial")
+        _verified_terminal = _copy_probe._prepare_account_terminal("atomic-copy-test")
+        _copy_marker = os.path.join(_partial_slot, ".gs_terminal_copy_complete.json")
+        _atomic_copy_ok = (os.path.isfile(_verified_terminal) and os.path.isfile(_copy_marker)
+                           and open(_verified_terminal, "rb").read() == b"verified-terminal-binary")
+    except Exception:
+        _atomic_copy_ok = False
+    finally:
+        platform.system = _old_platform_system
+        find_terminals = _old_find_terminals
+        if _old_mt5_path is None: os.environ.pop("MT5_PATH", None)
+        else: os.environ["MT5_PATH"] = _old_mt5_path
+        shutil.rmtree(_tmp_terminal_root, ignore_errors=True)
+    check("interrupted per-account MT5 terminal copy is rebuilt atomically", _atomic_copy_ok)
+    _tmp_running_root = tempfile.mkdtemp()
+    _running_source_dir = os.path.join(_tmp_running_root, "source")
+    os.makedirs(_running_source_dir, exist_ok=True)
+    _running_source = os.path.join(_running_source_dir, "terminal64.exe")
+    with open(_running_source, "wb") as _f: _f.write(b"source-terminal")
+    _old_mt5_path_running = os.environ.get("MT5_PATH")
+    _old_platform_running = platform.system
+    _old_ensure_running = ensure_package
+    try:
+        os.environ["MT5_PATH"] = _running_source
+        platform.system = lambda: "Windows"
+        _running_probe = Connector.__new__(Connector)
+        _running_probe.dir = os.path.join(_tmp_running_root, "connector-data")
+        _running_slot = os.path.join(_running_probe._account_dir("upgrade-running-test"), "terminal")
+        os.makedirs(_running_slot, exist_ok=True)
+        _running_target = os.path.join(_running_slot, "terminal64.exe")
+        with open(_running_target, "wb") as _f: _f.write(b"existing-live-terminal")
+        class _RunningProc:
+            info = {"exe": _running_target}
+        class _RunningPsutil:
+            @staticmethod
+            def process_iter(fields): return [_RunningProc()]
+        ensure_package = lambda module, package=None: _RunningPsutil()
+        _adopted_target = _running_probe._prepare_account_terminal("upgrade-running-test")
+        _adopt_manifest = json.load(open(os.path.join(_running_slot, ".gs_terminal_copy_complete.json"), encoding="utf-8"))
+        _running_terminal_preserved = (_adopted_target == _running_target and
+                                       open(_running_target, "rb").read() == b"existing-live-terminal" and
+                                       _adopt_manifest.get("adopted_existing_running_terminal") is True)
+    except Exception:
+        _running_terminal_preserved = False
+    finally:
+        platform.system = _old_platform_running
+        ensure_package = _old_ensure_running
+        if _old_mt5_path_running is None: os.environ.pop("MT5_PATH", None)
+        else: os.environ["MT5_PATH"] = _old_mt5_path_running
+        shutil.rmtree(_tmp_running_root, ignore_errors=True)
+    check("connector upgrade never deletes an account terminal that is still running", _running_terminal_preserved)
     # Verify the real adapter calls initialize(path, login=..., ...) with the path positional.
     class _FakeMT5Init:
         def __init__(self): self.args = None; self.kwargs = None
@@ -2633,10 +3128,11 @@ def selftest():
     _portable_before = os.environ.get("GS_MT5_PORTABLE")
     _delay_before = os.environ.get("GS_MT5_START_DELAY")
     _original_popen = subprocess.Popen
+    _popen_calls = []
     class _FakeTerminalProcess:
         pid = 12345
         def poll(self): return 0
-    subprocess.Popen = lambda *args, **kwargs: _FakeTerminalProcess()
+    subprocess.Popen = lambda *args, **kwargs: (_popen_calls.append((args, kwargs)) or _FakeTerminalProcess())
     os.environ["GS_MT5_PORTABLE"] = "1"
     os.environ["GS_MT5_START_DELAY"] = "0"
     try:
@@ -2652,7 +3148,32 @@ def selftest():
         else: os.environ["GS_MT5_PORTABLE"] = _portable_before
         if _delay_before is None: os.environ.pop("GS_MT5_START_DELAY", None)
         else: os.environ["GS_MT5_START_DELAY"] = _delay_before
-    check("MT5 initializes with positional terminal path and isolated portable mode", _path_positional)
+    check("MT5 initializes the isolated portable terminal without duplicate manual launch",
+          _path_positional and not _popen_calls)
+    _guard_seen = threading.Event()
+    _old_platform_system_guard = platform.system
+    _old_ensure_package_guard = ensure_package
+    _old_hide_path_guard = _hide_terminal_windows_for_path
+    class _GuardMT5(_FakeMT5Init):
+        def initialize(self, *args, **kwargs):
+            self.guard_active_before_initialize = _guard_seen.wait(0.75)
+            return super().initialize(*args, **kwargs)
+    _guard_mt5 = _GuardMT5()
+    _guard_probe = MT5Broker.__new__(MT5Broker)
+    _guard_probe.mt5, _guard_probe.path, _guard_probe.terminal_process = _guard_mt5, "C:/MT5/terminal64.exe", None
+    try:
+        platform.system = lambda: "Windows"
+        ensure_package = lambda module, package=None: object()
+        _hide_terminal_windows_for_path = lambda path, psutil_module=None: (_guard_seen.set() or 0)
+        _guard_probe.connect("123456", "test-password", "Broker-Demo", "demo")
+        _window_guard_precedes_init = bool(_guard_mt5.guard_active_before_initialize)
+    except Exception:
+        _window_guard_precedes_init = False
+    finally:
+        platform.system = _old_platform_system_guard
+        ensure_package = _old_ensure_package_guard
+        _hide_terminal_windows_for_path = _old_hide_path_guard
+    check("MT5 window suppression starts before terminal initialization", _window_guard_precedes_init)
     _sent_before = {"n": 0}
     _mt5_probe.account = lambda: {"login": "123456", "server": "Broker-Demo", "mode": "demo",
                                   "connected": True, "trade_allowed": False}
@@ -2670,6 +3191,40 @@ def selftest():
         e = AccountEngine(b, StateStore(os.path.join(d, "s.db")), "acc1", mode, "BOSSMODE98", dict(thresholds_validated=True, eval_interval_s=0, trail_start_r=0.5))
         e.start(); e.entries_allowed, e.lease_deadline = True, time.monotonic() + 60
         return b, e
+    # A status snapshot must never wait behind a broker operation holding the engine lock.
+    _snap_broker, _snap_engine = mk()
+    _lock_held, _release_lock = threading.Event(), threading.Event()
+    def _hold_engine_lock():
+        with _snap_engine.lock:
+            _lock_held.set()
+            _release_lock.wait(2.0)
+    _lock_thread = threading.Thread(target=_hold_engine_lock, daemon=True)
+    _lock_thread.start(); _lock_held.wait(1.0)
+    _snap_started = time.monotonic()
+    _fast_snap = _snap_engine.snapshot_fast()
+    _snap_elapsed = time.monotonic() - _snap_started
+    _release_lock.set(); _lock_thread.join(timeout=1.0)
+    check("worker liveness snapshot never blocks behind an MT5/broker operation",
+          _snap_elapsed < 0.1 and _fast_snap.get("snapshot_stale") is True)
+    class _FakeMT5Retry(_FakeMT5Init):
+        def __init__(self):
+            super().__init__(); self.calls = 0; self.shutdown_calls = 0
+        def initialize(self, *args, **kwargs):
+            self.calls += 1; self.args, self.kwargs = args, kwargs
+            return self.calls >= 3
+        def last_error(self): return (-10005, "IPC timeout")
+        def shutdown(self): self.shutdown_calls += 1
+    _retry_mt5 = _FakeMT5Retry()
+    _retry_probe = MT5Broker.__new__(MT5Broker)
+    _retry_probe.mt5, _retry_probe.path, _retry_probe.terminal_process = _retry_mt5, "C:/MT5/terminal64.exe", None
+    _retry_probe.expected_credentials, _retry_probe.expected_mode = None, None
+    _old_sleep = time.sleep
+    time.sleep = lambda _seconds: None
+    try:
+        _retry_probe.connect("123456", "test-password", "Broker-Demo", "demo")
+    finally:
+        time.sleep = _old_sleep
+    check("MT5 IPC timeout receives bounded same-terminal retries", _retry_mt5.calls == 3 and _retry_mt5.shutdown_calls == 2)
     b_utc, e_utc = mk()
     e_utc.entries_allowed = False
     b_utc.move(2000.0); e_utc.step()
@@ -2805,6 +3360,11 @@ def selftest():
     _qbpath = os.path.join(_coord._account_dir("customer-B"), "commands.json")
     _aa = json.load(open(os.path.join(_coord._account_dir("customer-A"), "assignment.json")))
     check("multi-account coordinator isolates assignments and command routing", len(_qa) == 1 and _qa[0]["command_id"] == "cmd-A" and not os.path.exists(_qbpath) and _aa["_server_time"] == 1234567890.0)
+    _coord.engine_cfg = dict(_contract_good)
+    _coord._persist_engine_config()
+    _cached_cfg = json.load(open(os.path.join(_coord.dir, "engine_config.json"), encoding="utf-8"))
+    check("account workers receive validated cached engine config without a startup Render request",
+          _cached_cfg.get("hash") == _contract_good["hash"] and _cached_cfg.get("connector_engine_protocol") == BOT_ENGINE_PROTOCOL_REQUIRED)
     _coord.store.c.close()
     if _old_data is None: os.environ.pop("GS_DATA_DIR", None)
     else: os.environ["GS_DATA_DIR"] = _old_data
@@ -2832,6 +3392,10 @@ def selftest():
         find_terminals = lambda: [_test_terminal_path]
         _lowram = resource_report(tempfile.mkdtemp(), 0)
         check("low-RAM host with 1.2 GiB available can admit one isolated demo worker", _lowram["effective_capacity"] == 1 and _lowram["available_account_slots"] == 1 and not _lowram["draining"])
+        _system_resource_metrics = lambda root: {"free_disk_bytes": int(10 * 1024**3), "total_disk_bytes": 20 * 1024**3, "available_ram_bytes": int(0.89 * 1024**3), "total_ram_bytes": 8 * 1024**3, "cpu_cores": 8, "cpu_percent": 10.0}
+        _prior_pc_ram = resource_report(tempfile.mkdtemp(), 0)
+        check("prior 0.89 GiB available-RAM PC is correctly denied a new MT5 worker", _prior_pc_ram["effective_capacity"] == 0 and _prior_pc_ram["available_account_slots"] == 0 and _prior_pc_ram["draining"])
+        check("prior PC capacity diagnostic explains the insufficient RAM blocker", "Insufficient free RAM" in resource_capacity_blocker(_prior_pc_ram))
         _system_resource_metrics = lambda root: {"free_disk_bytes": int(1.0 * 1024**3), "total_disk_bytes": 20 * 1024**3, "available_ram_bytes": int(1.2 * 1024**3), "total_ram_bytes": 8 * 1024**3, "cpu_cores": 8, "cpu_percent": 10.0}
         _lowdisk = resource_report(tempfile.mkdtemp(), 0)
         check("low-storage host preserves a safety reserve and can admit one measured small terminal", _lowdisk["effective_capacity"] == 1 and _lowdisk["available_account_slots"] == 1)
@@ -2860,11 +3424,12 @@ def selftest():
     # Render scheduler must spread new accounts across healthy controllers by resource load.
     try:
         _old_web = os.environ.get("WEB_SHARED_SECRET"); _old_cred = os.environ.get("CREDENTIAL_KEY")
-        _old_mw = os.environ.get("MAX_ACCOUNTS_PER_WORKER")
+        _old_mw = os.environ.get("MAX_ACCOUNTS_PER_WORKER"); _old_enroll = os.environ.get("WORKER_ENROLL_KEY")
         from cryptography.fernet import Fernet as _Fernet
         os.environ["WEB_SHARED_SECRET"] = "test-secret-for-scheduler-1234567890"
         os.environ["CREDENTIAL_KEY"] = _Fernet.generate_key().decode()
         os.environ["MAX_ACCOUNTS_PER_WORKER"] = "0"
+        os.environ["WORKER_ENROLL_KEY"] = "connector-selftest-enrollment-key-0123456789"
         _cfg = _bot_engine.Config(); _db = _bot_engine.DB("sqlite:///:memory:"); _bot = _bot_engine.Bot(_cfg, _db)
         _ts = _bot_engine.now()
         with _db.tx() as _tx:
@@ -2889,7 +3454,7 @@ def selftest():
         check("Render resource scheduler distributes RUNNING accounts and does not dispatch saved STOPPED accounts",
               len(_assigned_ids) == 2 and len(set(_assigned_ids)) == 2 and "scheduler-account-stopped" not in _assigned_ids)
         _db.conn.close()
-        for _name, _old in (("WEB_SHARED_SECRET", _old_web), ("CREDENTIAL_KEY", _old_cred), ("MAX_ACCOUNTS_PER_WORKER", _old_mw)):
+        for _name, _old in (("WEB_SHARED_SECRET", _old_web), ("CREDENTIAL_KEY", _old_cred), ("MAX_ACCOUNTS_PER_WORKER", _old_mw), ("WORKER_ENROLL_KEY", _old_enroll)):
             if _old is None: os.environ.pop(_name, None)
             else: os.environ[_name] = _old
     except Exception as _e:
