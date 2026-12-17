@@ -46,7 +46,7 @@ BOT_ENGINE_SOURCE_URL = os.environ.get("GS_BOT_ENGINE_URL", "").strip()
 
 BOT_URL = os.environ.get("GS_BOT_URL", "https://gold-trading-bot-1-15n5.onrender.com").strip().rstrip("/")  # Gold Scalper AI BOT on Render
 AUTO_INSTALL_MT5 = False  # The connector must use an already-installed MT5 terminal; it never installs a second MT5 product.
-MT5_SETUP_URL = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+MT5_SETUP_URL = os.environ.get("GS_MT5_SETUP_URL", "").strip()  # Optional installer URL; no language/runtime dependency.
 
 # =============================================================================
 # SECTION 2 - utilities, logging with redaction, DPAPI secret store, state store
@@ -728,17 +728,25 @@ _engine_override = os.environ.get("GS_BOT_ENGINE_PATH", "").strip()
 _engine_candidates = ([os.path.abspath(os.path.expandvars(os.path.expanduser(_engine_override)))]
                       if _engine_override else [])
 if not _engine_override:
-    # Prefer the BOT source shipped beside this connector. The two GitHub
-    # repositories are released independently, so a persistent cache or an
-    # older renamed GoldScalperAI_BOT.py can have the same protocol number
-    # while still containing stale trading behavior. In the source/CI layout,
-    # bot.py is the authoritative paired engine file. In the Windows installer
-    # layout, bot.py may be absent and the bundled canonical filename is used.
+    # Prefer the paired Python BOT source shipped beside this connector. GitHub
+    # releases may retain a timestamped upload name, so discover bot*.py too.
     _engine_candidates += [
         os.path.join(_BUNDLE_ROOT, "bot.py"),
+        os.path.join(_BUNDLE_ROOT, "good.py"),
+    ]
+    try:
+        import glob as _glob
+        _named_bot_sources = sorted(
+            (x for x in _glob.glob(os.path.join(_BUNDLE_ROOT, "bot*.py"))
+             if os.path.basename(x).lower() not in ("connector.py", "goldscalperai_connector.py")),
+            key=lambda x: (os.path.basename(x).lower() != "bot.py", -os.path.getmtime(x)),
+        )
+        _engine_candidates += _named_bot_sources
+    except Exception:
+        pass
+    _engine_candidates += [
         os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
-        # Keep the verified cache as an offline fallback only when no paired
-        # engine is shipped with this connector.
+        # Preserve the verified offline cache as the final fallback.
         os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"),
     ]
 _BOT_ENGINE_PATH = None
@@ -2999,15 +3007,15 @@ def selftest():
     check("gold symbol readiness accepts enabled trade modes and rejects close-only mode",
           _symbol_ready["ready_for_new_entries"] and not _symbol_blocked["ready_for_new_entries"])
     check("all original strategy calculations available", strategy_gaps() == [])
-    # Regression parity: MQL5 GoldScalperEA uses goldPipSize=0.01 and RiskManager
-    # converts spreadPips back to USD with *0.10. A $0.20 spread contributes $2.00.
+    # Python BOT regression: a $0.20 gold spread contributes $2.00 to the
+    # dynamic stop/target calculation under the preserved strategy rules.
     _spread_ctx = {"tick": {"bid": 3000.00, "ask": 3000.20},
                    "ticks": [{"bid": 3000.00, "ask": 3000.00},
                              {"bid": 3000.00, "ask": 3000.00},
                              {"bid": 3000.00, "ask": 3000.00}],
                    "confidence": 6, "n": 0}
     _spread_result = original_dynamic_sl_tp("BUY", _spread_ctx)
-    check("MQL5 spread-to-USD conversion parity ($0.20 spread)",
+    check("Python gold spread-to-USD calculation ($0.20 spread)",
           abs(_spread_result[0] - 3.0) < 1e-10 and abs(_spread_result[1] - 3.024) < 1e-10)
     check("original tick momentum weighting", original_raw_score([{'bid':2000.0,'ask':2000.2},{'bid':2000.1,'ask':2000.3},{'bid':2000.2,'ask':2000.4}], 2000.0) == 10.0)
     check("<3 ticks -> BUY/6", momentum_signal([1, 2], 1) == ("BUY", 6))
