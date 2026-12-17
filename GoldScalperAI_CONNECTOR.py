@@ -744,17 +744,8 @@ if not _engine_override:
         _engine_candidates += _named_bot_sources
     except Exception:
         pass
-    # The BOT and connector are maintained in separate repositories. Support
-    # all three legitimate deployment layouts:
-    #   1. BOT source beside the connector (source checkout / PyInstaller bundle).
-    #   2. Both uploaded project folders extracted side-by-side.
-    #   3. A previously verified offline engine cache.
-    _connector_parent = os.path.dirname(os.path.abspath(_BUNDLE_ROOT))
     _engine_candidates += [
         os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
-        os.path.join(_connector_parent, "GoldScalperAI_BOT.py"),
-        os.path.join(_connector_parent, "Gold-trading-bot-main", "GoldScalperAI_BOT.py"),
-        os.path.join(_connector_parent, "Gold-trading-bot-main", "bot.py"),
         # Preserve the verified offline cache as the final fallback.
         os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"),
     ]
