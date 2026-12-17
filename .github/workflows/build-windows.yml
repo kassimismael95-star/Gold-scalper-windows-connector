@@ -56,34 +56,35 @@ jobs:
 
           Write-Host "Connector source: $connector"
 
-      - name: Download compatible BOT engine
+      - name: Download pinned BOT engine from the separate BOT repository
         shell: pwsh
-        env:
-          ENGINE_URL: ${{ vars.BOT_ENGINE_RAW_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
 
-          if ([string]::IsNullOrWhiteSpace($env:ENGINE_URL)) {
-            throw 'Missing repository variable BOT_ENGINE_RAW_URL.'
-          }
+          # Pin to the exact BOT source supplied for this connector integration.
+          # A mutable main-branch URL can silently change the tested strategy.
+          $engineUrl = 'https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/bd55a28a8c27ca6a10cebb06c19be27ca14180e8/GoldScalperAI_BOT.py'
+          $expectedSha256 = 'af7fd200eebac84f06d630ac5fb50b7b242a4db85f4217a1b7dcba7b3bae373b'
 
-          if ($env:ENGINE_URL -notmatch '^https://raw\.githubusercontent\.com/') {
-            throw 'BOT_ENGINE_RAW_URL must be a raw.githubusercontent.com URL.'
-          }
-
-          Invoke-WebRequest -Uri $env:ENGINE_URL -OutFile 'GoldScalperAI_BOT.py'
+          Invoke-WebRequest -Uri $engineUrl -OutFile 'GoldScalperAI_BOT.py'
 
           if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) {
             throw 'BOT engine download failed.'
           }
 
           $size = (Get-Item 'GoldScalperAI_BOT.py').Length
-
           if ($size -lt 10000) {
             throw 'Downloaded BOT engine is unexpectedly small.'
           }
 
-          Write-Host "BOT engine downloaded: $size bytes"
+          $actualSha256 = (Get-FileHash 'GoldScalperAI_BOT.py' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "BOT engine SHA-256 mismatch. Expected $expectedSha256 but received $actualSha256"
+          }
+
+          Write-Host "BOT engine downloaded and verified: $size bytes"
+          Write-Host "BOT_ENGINE_SHA256=$actualSha256"
+          Write-Host "BOT_ENGINE_COMMIT=bd55a28a8c27ca6a10cebb06c19be27ca14180e8"
 
       - name: Check required BOT engine functions
         shell: pwsh
