@@ -728,8 +728,16 @@ _engine_override = os.environ.get("GS_BOT_ENGINE_PATH", "").strip()
 _engine_candidates = ([os.path.abspath(os.path.expandvars(os.path.expanduser(_engine_override)))]
                       if _engine_override else [])
 if not _engine_override:
-    # Prefer the paired Python BOT source shipped beside this connector. GitHub
-    # releases may retain a timestamped upload name, so discover bot*.py too.
+    # The Windows Actions workflow downloads the paired engine from the separate
+    # Gold-trading-bot repository to this exact filename before running tests and
+    # packaging. Always prefer that explicit build input over generic bot.py,
+    # good.py, timestamped bot*.py, or an old per-user cache. Those generic names
+    # may be stale leftovers and must never shadow the engine selected by CI.
+    _engine_candidates += [
+        os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
+    ]
+    # Support manually paired/source installs that use legacy filenames only
+    # when the canonical BOT source is absent.
     _engine_candidates += [
         os.path.join(_BUNDLE_ROOT, "bot.py"),
         os.path.join(_BUNDLE_ROOT, "good.py"),
@@ -741,14 +749,12 @@ if not _engine_override:
              if os.path.basename(x).lower() not in ("connector.py", "goldscalperai_connector.py")),
             key=lambda x: (os.path.basename(x).lower() != "bot.py", -os.path.getmtime(x)),
         )
-        _engine_candidates += _named_bot_sources
+        _engine_candidates += [x for x in _named_bot_sources
+                               if os.path.abspath(x) not in {os.path.abspath(y) for y in _engine_candidates}]
     except Exception:
         pass
-    _engine_candidates += [
-        os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py"),
-        # Preserve the verified offline cache as the final fallback.
-        os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"),
-    ]
+    # Preserve the verified offline cache as the final fallback only.
+    _engine_candidates.append(os.path.join(data_dir(), "engine", "GoldScalperAI_BOT.py"))
 _BOT_ENGINE_PATH = None
 _engine_errors = []
 for _candidate in _engine_candidates:
@@ -2942,6 +2948,18 @@ def selftest():
           not _is_immutable_engine_url("https://raw.githubusercontent.com/example/repo/main/GoldScalperAI_BOT.py"))
     check("BOT engine source is accepted by protocol rather than exact version/hash",
           _valid_engine_source(open(_BOT_ENGINE_PATH, "r", encoding="utf-8").read(), _BOT_ENGINE_PATH))
+    _canonical_bot_path = os.path.join(_BUNDLE_ROOT, "GoldScalperAI_BOT.py")
+    check("CI canonical GoldScalperAI_BOT.py takes priority over stale generic BOT files",
+          bool(_engine_override) or not os.path.isfile(_canonical_bot_path) or
+          os.path.abspath(_BOT_ENGINE_PATH) == os.path.abspath(_canonical_bot_path))
+    try:
+        with open(_BOT_ENGINE_PATH, "rb") as _engine_file:
+            _loaded_engine_sha256 = hashlib.sha256(_engine_file.read()).hexdigest()
+        print("BOT_ENGINE_SELECTED=%s" % os.path.basename(_BOT_ENGINE_PATH))
+        print("BOT_ENGINE_VERSION=%s" % str(getattr(_bot_engine, "VERSION", "unknown")))
+        print("BOT_ENGINE_SHA256=%s" % _loaded_engine_sha256)
+    except Exception as _engine_diag_exc:
+        print("BOT_ENGINE_DIAGNOSTIC_ERROR=%s" % _safe_diagnostic(_engine_diag_exc, 200))
     _contract_good = {"bot_version": "5.9.1", "connector_engine_protocol": BOT_ENGINE_PROTOCOL_REQUIRED,
                       "config_schema": BACKEND_CONFIG_SCHEMA_REQUIRED,
                       "capabilities": sorted(REQUIRED_BACKEND_CAPABILITIES), "hash": "0123456789abcdef"}
