@@ -1,5 +1,5 @@
 #define MyAppName "Gold Scalper AI Connector"
-#define MyAppVersion "5.7.0"
+#define AppVersion "5.40.13"
 #define MyAppPublisher "Gold Scalper AI"
 #define MyAppExeName "GoldScalperAI_CONNECTOR.exe"
 
