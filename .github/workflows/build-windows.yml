@@ -233,6 +233,23 @@ jobs:
 
           Write-Host 'PASS: Connector source self-tests.'
 
+      - name: Prepare BOT self-test temporary directory on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # The downloaded BOT self-test uses POSIX-style /tmp paths for two
+          # SQLite fixtures. On Windows, /tmp resolves to the root of the
+          # current drive, so create that directory before running the tests.
+          $botTempDirectory = Join-Path $env:SystemDrive 'tmp'
+          New-Item -ItemType Directory -Path $botTempDirectory -Force | Out-Null
+
+          if (!(Test-Path $botTempDirectory -PathType Container)) {
+            throw "Could not create BOT self-test temporary directory: $botTempDirectory"
+          }
+
+          Write-Host "PASS: BOT self-test temporary directory exists: $botTempDirectory"
+
       - name: Run BOT engine self-tests
         shell: pwsh
         run: |
