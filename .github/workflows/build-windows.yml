@@ -1,3 +1,4 @@
+
 name: Build Gold Scalper AI Windows Installer
 
 on:
@@ -81,14 +82,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          # Resolve main to an immutable commit for this build. The previous
-          # workflow hard-pinned bd55a28..., which did not expose the telemetry
-          # normalizer required by the connector's TASK 56 self-tests.
           $headers = @{
             Accept = 'application/vnd.github+json'
             'X-GitHub-Api-Version' = '2022-11-28'
             'User-Agent' = 'GoldScalperAI-Windows-Installer'
           }
+
           $commitInfo = Invoke-RestMethod `
             -Uri 'https://api.github.com/repos/kassimismael95-star/Gold-trading-bot/commits/main' `
             -Headers $headers `
@@ -100,7 +99,10 @@ jobs:
           }
 
           $engineUrl = "https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/$botCommit/GoldScalperAI_BOT.py"
-          Invoke-WebRequest -Uri $engineUrl -OutFile 'GoldScalperAI_BOT.py' -Headers @{ 'User-Agent' = 'GoldScalperAI-Windows-Installer' }
+
+          Invoke-WebRequest -Uri $engineUrl -OutFile 'GoldScalperAI_BOT.py' -Headers @{
+            'User-Agent' = 'GoldScalperAI-Windows-Installer'
+          }
 
           if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) {
             throw 'BOT engine download failed.'
@@ -112,6 +114,7 @@ jobs:
           }
 
           $actualSha256 = (Get-FileHash 'GoldScalperAI_BOT.py' -Algorithm SHA256).Hash.ToLowerInvariant()
+
           "BOT_ENGINE_COMMIT=$botCommit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "BOT_ENGINE_SHA256=$actualSha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -167,7 +170,6 @@ jobs:
               "round_tick",
               "NeedsOriginalSource",
               "UnknownOutcome",
-              # Required by connector TASK 56 customer telemetry self-tests.
               "normalize_customer_telemetry",
           }
 
@@ -238,17 +240,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
 
-          # The downloaded BOT self-test uses POSIX-style /tmp paths for two
-          # SQLite fixtures. On Windows, /tmp resolves to the root of the
-          # current drive, so create that directory before running the tests.
-          $botTempDirectory = Join-Path $env:SystemDrive 'tmp'
+          # Use the actual runner working drive. The BOT self-test uses
+          # POSIX-style /tmp paths, which resolve against this drive on Windows.
+          $currentDriveRoot = [System.IO.Path]::GetPathRoot((Get-Location).Path)
+          $botTempDirectory = Join-Path $currentDriveRoot 'tmp'
+
           New-Item -ItemType Directory -Path $botTempDirectory -Force | Out-Null
 
           if (!(Test-Path $botTempDirectory -PathType Container)) {
-            throw "Could not create BOT self-test temporary directory: $botTempDirectory"
+            throw "Could not create BOT temporary directory: $botTempDirectory"
           }
 
-          Write-Host "PASS: BOT self-test temporary directory exists: $botTempDirectory"
+          Write-Host "PASS: BOT temporary directory exists: $botTempDirectory"
 
       - name: Run BOT engine self-tests
         shell: pwsh
@@ -340,6 +343,7 @@ jobs:
           if (!(Test-Path $app -PathType Leaf)) {
             throw 'Standalone Windows application EXE was not created.'
           }
+
           Write-Host "Standalone application created: $app"
 
       - name: Verify packaged application files
@@ -348,13 +352,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $folder = 'dist\GoldScalperAI_Connector'
           $exe = Join-Path $folder 'GoldScalperAI_Connector.exe'
-          if (!(Test-Path $exe -PathType Leaf)) { throw 'Connector executable is missing.' }
+
+          if (!(Test-Path $exe -PathType Leaf)) {
+            throw 'Connector executable is missing.'
+          }
 
           $bot = Get-ChildItem -Path $folder -Filter 'GoldScalperAI_BOT.py' -File -Recurse | Select-Object -First 1
-          if (!$bot) { throw 'BOT engine was not included in the PyInstaller application.' }
+          if (!$bot) {
+            throw 'BOT engine was not included in the PyInstaller application.'
+          }
 
           $icon = Get-ChildItem -Path $folder -Filter 'GoldScalperAI.ico' -File -Recurse | Select-Object -First 1
-          if (!$icon) { throw 'Application icon was not included in the PyInstaller application.' }
+          if (!$icon) {
+            throw 'Application icon was not included in the PyInstaller application.'
+          }
 
           Write-Host "PASS: Connector EXE: $exe"
           Write-Host "PASS: BOT engine: $($bot.FullName)"
@@ -365,24 +376,40 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           choco install innosetup --yes --no-progress
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup installation failed.'
+          }
 
       - name: Build Windows installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
-          if (!$iscc) { throw 'Inno Setup compiler was not found.' }
+          ) | Where-Object {
+            Test-Path $_ -PathType Leaf
+          } | Select-Object -First 1
+
+          if (!$iscc) {
+            throw 'Inno Setup compiler was not found.'
+          }
 
           & $iscc /Qp 'GoldScalperAI_Installer.iss'
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup compilation failed.'
+          }
 
           $installer = Get-ChildItem 'installer-output' -Filter 'GoldScalperAI_Connector_Setup_*.exe' -File | Select-Object -First 1
-          if (!$installer) { throw 'Expected installer EXE was not produced.' }
-          if ($installer.Length -lt 1000000) { throw 'Installer EXE is unexpectedly small.' }
+
+          if (!$installer) {
+            throw 'Expected installer EXE was not produced.'
+          }
+
+          if ($installer.Length -lt 1000000) {
+            throw 'Installer EXE is unexpectedly small.'
+          }
 
           Write-Host "PASS: Installer created: $($installer.FullName)"
           Write-Host "Installer size: $($installer.Length) bytes"
