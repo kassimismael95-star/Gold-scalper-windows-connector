@@ -233,6 +233,50 @@ jobs:
 
           Write-Host 'PASS: Connector source self-tests.'
 
+      - name: Run BOT engine self-tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          python GoldScalperAI_BOT.py selftest
+          if ($LASTEXITCODE -ne 0) {
+            throw 'BOT engine source self-tests failed.'
+          }
+
+          Write-Host 'PASS: BOT engine source self-tests.'
+
+      - name: Verify connector and installer versions match
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import ast
+          import re
+          from pathlib import Path
+
+          connector = Path(__import__('os').environ['CONNECTOR_SOURCE']).read_text(encoding='utf-8-sig')
+          tree = ast.parse(connector)
+          version = None
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  if any(isinstance(t, ast.Name) and t.id == 'VERSION' for t in node.targets):
+                      version = ast.literal_eval(node.value)
+                      break
+          if not isinstance(version, str):
+              raise SystemExit('Connector VERSION was not found as a literal string.')
+          match = re.match(r'^(\d+\.\d+\.\d+)', version)
+          if not match:
+              raise SystemExit(f'Connector VERSION has no numeric release prefix: {version!r}')
+          iss = Path('GoldScalperAI_Installer.iss').read_text(encoding='utf-8-sig')
+          installer = re.search(r'^#define\s+AppVersion\s+"([^"]+)"\s*$', iss, re.MULTILINE)
+          if not installer:
+              raise SystemExit('Inno Setup AppVersion definition was not found.')
+          if installer.group(1) != match.group(1):
+              raise SystemExit(f'Installer version {installer.group(1)!r} does not match connector release {match.group(1)!r}.')
+          print(f'PASS: connector {version} matches installer {installer.group(1)}.')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Connector/installer version check failed.' }
+
       - name: Build standalone Windows application
         shell: pwsh
         run: |
