@@ -56,6 +56,26 @@ jobs:
 
           Write-Host "Connector source: $connector"
 
+      - name: Require deterministic SQLite cleanup in connector self-test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import ast
+          from pathlib import Path
+          source_path = Path(__import__('os').environ['CONNECTOR_SOURCE'])
+          source = source_path.read_text(encoding='utf-8-sig')
+          tree = ast.parse(source)
+          state_store = next((node for node in tree.body
+                              if isinstance(node, ast.ClassDef) and node.name == 'StateStore'), None)
+          if state_store is None or not any(isinstance(node, ast.FunctionDef) and node.name == 'close'
+                                            for node in state_store.body):
+              raise SystemExit('Connector is missing StateStore.close(); Windows state.db cleanup is not fixed.')
+          if 'for _connection_owner in (_conn_second, _conn_first):' not in source:
+              raise SystemExit('TASK 5.7 self-test does not close both SQLite stores before temporary-directory cleanup.')
+          print('PASS: TASK 5.7 explicitly closes both SQLite connections before Windows temp cleanup.')
+          '@ | python -
+
       - name: Download current compatible BOT engine and pin this build to its exact commit
         shell: pwsh
         run: |
