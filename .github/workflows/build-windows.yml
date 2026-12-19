@@ -56,37 +56,50 @@ jobs:
 
           Write-Host "Connector source: $connector"
 
-      - name: Download pinned BOT engine from the separate BOT repository
+      - name: Download current compatible BOT engine and pin this build to its exact commit
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          # Pin to the exact BOT source supplied for this connector integration.
-          # A mutable main-branch URL can silently change the tested strategy.
-          $engineUrl = 'https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/bd55a28a8c27ca6a10cebb06c19be27ca14180e8/GoldScalperAI_BOT.py'
-          $expectedSha256 = 'af7fd200eebac84f06d630ac5fb50b7b242a4db85f4217a1b7dcba7b3bae373b'
+          # Resolve main to an immutable commit for this build. The previous
+          # workflow hard-pinned bd55a28..., which did not expose the telemetry
+          # normalizer required by the connector's TASK 56 self-tests.
+          $headers = @{
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent' = 'GoldScalperAI-Windows-Installer'
+          }
+          $commitInfo = Invoke-RestMethod `
+            -Uri 'https://api.github.com/repos/kassimismael95-star/Gold-trading-bot/commits/main' `
+            -Headers $headers `
+            -Method Get
 
-          Invoke-WebRequest -Uri $engineUrl -OutFile 'GoldScalperAI_BOT.py'
+          $botCommit = [string]$commitInfo.sha
+          if ($botCommit -notmatch '^[0-9a-fA-F]{40}$') {
+            throw "GitHub returned an invalid BOT commit SHA: '$botCommit'"
+          }
+
+          $engineUrl = "https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/$botCommit/GoldScalperAI_BOT.py"
+          Invoke-WebRequest -Uri $engineUrl -OutFile 'GoldScalperAI_BOT.py' -Headers @{ 'User-Agent' = 'GoldScalperAI-Windows-Installer' }
 
           if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) {
             throw 'BOT engine download failed.'
           }
 
           $size = (Get-Item 'GoldScalperAI_BOT.py').Length
-          if ($size -lt 10000) {
-            throw 'Downloaded BOT engine is unexpectedly small.'
+          if ($size -lt 10000 -or $size -gt 8388608) {
+            throw "Downloaded BOT engine size is outside the accepted 10 KB–8 MB range: $size"
           }
 
           $actualSha256 = (Get-FileHash 'GoldScalperAI_BOT.py' -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualSha256 -ne $expectedSha256) {
-            throw "BOT engine SHA-256 mismatch. Expected $expectedSha256 but received $actualSha256"
-          }
+          "BOT_ENGINE_COMMIT=$botCommit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BOT_ENGINE_SHA256=$actualSha256" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          Write-Host "BOT engine downloaded and verified: $size bytes"
-          Write-Host "BOT_ENGINE_SHA256=$actualSha256"
-          Write-Host "BOT_ENGINE_COMMIT=bd55a28a8c27ca6a10cebb06c19be27ca14180e8"
+          Write-Host "BOT engine commit: $botCommit"
+          Write-Host "BOT engine SHA-256: $actualSha256"
+          Write-Host "BOT engine size: $size bytes"
 
-      - name: Check required BOT engine functions
+      - name: Check required BOT engine functions and connector protocol
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -98,15 +111,26 @@ jobs:
           source = Path("GoldScalperAI_BOT.py").read_text(encoding="utf-8-sig")
           tree = ast.parse(source)
 
-          names = {
-              node.name
+          top_level = {
+              node.name: node
               for node in tree.body
-              if isinstance(node, (
-                  ast.FunctionDef,
-                  ast.AsyncFunctionDef,
-                  ast.ClassDef
-              ))
+              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
           }
+
+          assignments = {}
+          for node in tree.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name):
+                          try:
+                              assignments[target.id] = ast.literal_eval(node.value)
+                          except Exception:
+                              pass
+              elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                  try:
+                      assignments[node.target.id] = ast.literal_eval(node.value)
+                  except Exception:
+                      pass
 
           required = {
               "AccountEngine",
@@ -122,24 +146,27 @@ jobs:
               "floor_step",
               "round_tick",
               "NeedsOriginalSource",
-              "UnknownOutcome"
+              "UnknownOutcome",
+              # Required by connector TASK 56 customer telemetry self-tests.
+              "normalize_customer_telemetry",
           }
 
-          missing = sorted(required - names)
-
+          missing = sorted(required - set(top_level))
           if missing:
+              raise SystemExit("BOT engine is incompatible. Missing top-level API: " + ", ".join(missing))
+
+          if assignments.get("CONNECTOR_ENGINE_PROTOCOL") != 1:
               raise SystemExit(
-                  "BOT engine is incompatible. Missing: "
-                  + ", ".join(missing)
+                  "BOT engine connector protocol mismatch: expected 1, got "
+                  + repr(assignments.get("CONNECTOR_ENGINE_PROTOCOL"))
               )
 
-          print("PASS: BOT engine required names verified.")
+          print("PASS: BOT engine required names and connector protocol verified.")
+          print("BOT_ENGINE_VERSION=" + str(assignments.get("VERSION", "unknown")))
           '@
 
           $script | Set-Content -Encoding UTF8 check_engine.py
-
           python check_engine.py
-
           if ($LASTEXITCODE -ne 0) {
             throw 'BOT engine compatibility check failed.'
           }
@@ -150,13 +177,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install 'pyinstaller>=6.10,<7'
-          python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed.' }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Python dependency installation or validation failed.'
-          }
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Project dependency installation failed.' }
+
+          python -m pip install 'pyinstaller>=6.10,<7'
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller installation failed.' }
+
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'Python dependency validation failed.' }
 
       - name: Check Python syntax
         shell: pwsh
@@ -164,14 +194,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           python -m py_compile "$env:CONNECTOR_SOURCE"
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Connector syntax check failed.'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'Connector syntax check failed.' }
 
           python -m py_compile GoldScalperAI_BOT.py
-          if ($LASTEXITCODE -ne 0) {
-            throw 'BOT engine syntax check failed.'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'BOT engine syntax check failed.' }
 
           Write-Host 'PASS: Python syntax checks.'
 
@@ -181,7 +207,6 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           python "$env:CONNECTOR_SOURCE" selftest
-
           if ($LASTEXITCODE -ne 0) {
             throw 'Connector source self-tests failed.'
           }
@@ -228,52 +253,27 @@ jobs:
             --hidden-import psutil `
             "$env:CONNECTOR_SOURCE"
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'PyInstaller build failed.'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
 
           $app = 'dist\GoldScalperAI_Connector\GoldScalperAI_Connector.exe'
-
           if (!(Test-Path $app -PathType Leaf)) {
             throw 'Standalone Windows application EXE was not created.'
           }
-
           Write-Host "Standalone application created: $app"
 
       - name: Verify packaged application files
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-
           $folder = 'dist\GoldScalperAI_Connector'
-
           $exe = Join-Path $folder 'GoldScalperAI_Connector.exe'
+          if (!(Test-Path $exe -PathType Leaf)) { throw 'Connector executable is missing.' }
 
-          if (!(Test-Path $exe -PathType Leaf)) {
-            throw 'Connector executable is missing.'
-          }
+          $bot = Get-ChildItem -Path $folder -Filter 'GoldScalperAI_BOT.py' -File -Recurse | Select-Object -First 1
+          if (!$bot) { throw 'BOT engine was not included in the PyInstaller application.' }
 
-          $bot = Get-ChildItem `
-            -Path $folder `
-            -Filter 'GoldScalperAI_BOT.py' `
-            -File `
-            -Recurse |
-            Select-Object -First 1
-
-          if (!$bot) {
-            throw 'BOT engine was not included in the PyInstaller application.'
-          }
-
-          $icon = Get-ChildItem `
-            -Path $folder `
-            -Filter 'GoldScalperAI.ico' `
-            -File `
-            -Recurse |
-            Select-Object -First 1
-
-          if (!$icon) {
-            throw 'Application icon was not included in the PyInstaller application.'
-          }
+          $icon = Get-ChildItem -Path $folder -Filter 'GoldScalperAI.ico' -File -Recurse | Select-Object -First 1
+          if (!$icon) { throw 'Application icon was not included in the PyInstaller application.' }
 
           Write-Host "PASS: Connector EXE: $exe"
           Write-Host "PASS: BOT engine: $($bot.FullName)"
@@ -283,48 +283,25 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-
           choco install innosetup --yes --no-progress
-
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Inno Setup installation failed.'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
 
       - name: Build Windows installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          ) | Where-Object {
-            Test-Path $_ -PathType Leaf
-          } | Select-Object -First 1
-
-          if (!$iscc) {
-            throw 'Inno Setup compiler was not found.'
-          }
+          ) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+          if (!$iscc) { throw 'Inno Setup compiler was not found.' }
 
           & $iscc /Qp 'GoldScalperAI_Installer.iss'
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Inno Setup compilation failed.'
-          }
-
-          $installer = Get-ChildItem `
-            'installer-output' `
-            -Filter 'GoldScalperAI_Connector_Setup_*.exe' `
-            -File |
-            Select-Object -First 1
-
-          if (!$installer) {
-            throw 'Expected installer EXE was not produced.'
-          }
-
-          if ($installer.Length -lt 1000000) {
-            throw 'Installer EXE is unexpectedly small.'
-          }
+          $installer = Get-ChildItem 'installer-output' -Filter 'GoldScalperAI_Connector_Setup_*.exe' -File | Select-Object -First 1
+          if (!$installer) { throw 'Expected installer EXE was not produced.' }
+          if ($installer.Length -lt 1000000) { throw 'Installer EXE is unexpectedly small.' }
 
           Write-Host "PASS: Installer created: $($installer.FullName)"
           Write-Host "Installer size: $($installer.Length) bytes"
