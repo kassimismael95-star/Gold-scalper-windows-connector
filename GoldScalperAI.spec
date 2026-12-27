@@ -26,7 +26,7 @@ for package in ("psutil", "pystray", "PIL", "requests"):
     hiddenimports += collect_submodules(package)
 
 a = Analysis(
-    ["GoldScalperAI_CONNECTOR.py"],
+    ["connector.py"],
     pathex=[str(ROOT)],
     binaries=[],
     datas=[(str(ENGINE), ".")],
@@ -46,7 +46,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="GoldScalperAI_CONNECTOR",
+    name="GoldScalperAI_Connector",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
