@@ -1,6 +1,6 @@
 
 #define AppName "Gold Scalper AI Connector"
-#define AppVersion "5.40.58"
+#define AppVersion "5.40.59"
 #define AppPublisher "Gold Scalper AI"
 #define AppExe "GoldScalperAI_Connector.exe"
 
@@ -9,7 +9,7 @@ AppId={{9C02A7D1-7D4C-4D7A-9A8B-5B37E9C1A510}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
-DefaultDirName={autopf}\Gold Scalper AI Connector
+DefaultDirName={localappdata}\Programs\Gold Scalper AI Connector
 DefaultGroupName=Gold Scalper AI Connector
 OutputDir=installer-output
 OutputBaseFilename=GoldScalperAI_Connector_Setup_{#AppVersion}
@@ -17,7 +17,7 @@ SetupIconFile=GoldScalperAI.ico
 UninstallDisplayIcon={app}\{#AppExe}
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
