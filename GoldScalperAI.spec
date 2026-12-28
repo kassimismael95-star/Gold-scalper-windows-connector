@@ -1,20 +1,34 @@
 # -*- mode: python ; coding: utf-8 -*-
+"""Gold Scalper AI Connector PyInstaller onedir build.
+
+The Inno Setup installer consumes dist/GoldScalperAI_Connector/ recursively.
+Keep this spec aligned with that directory layout and the GitHub Actions build.
+"""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
 ENGINE = ROOT / "GoldScalperAI_BOT.py"
+ICON = ROOT / "GoldScalperAI.ico"
 
 if not ENGINE.is_file():
     raise FileNotFoundError(
         "GoldScalperAI_BOT.py is missing. "
-        "The compatible BOT engine must be downloaded before packaging."
+        "The compatible BOT engine must be placed beside connector.py before packaging."
     )
+if not ICON.is_file():
+    raise FileNotFoundError("GoldScalperAI.ico is missing from the connector source directory.")
 
 hiddenimports = [
     "MetaTrader5",
     "requests",
+    "urllib3",
+    "certifi",
+    "charset_normalizer",
+    "idna",
+    "cryptography",
+    "cryptography.fernet",
     "psutil",
     "pystray",
     "PIL",
@@ -22,14 +36,18 @@ hiddenimports = [
     "PIL.ImageDraw",
 ]
 
-for package in ("psutil", "pystray", "PIL", "requests"):
+for package in ("MetaTrader5", "requests", "urllib3", "certifi", "charset_normalizer",
+                "idna", "cryptography", "psutil", "pystray", "PIL"):
     hiddenimports += collect_submodules(package)
 
+# Deduplicate while preserving deterministic order.
+hiddenimports = list(dict.fromkeys(hiddenimports))
+
 a = Analysis(
-    ["connector.py"],
+    [str(ROOT / "connector.py")],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[(str(ENGINE), ".")],
+    datas=[(str(ENGINE), "."), (str(ICON), ".")],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -43,9 +61,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="GoldScalperAI_Connector",
     debug=False,
     bootloader_ignore_signals=False,
@@ -53,4 +70,15 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    icon=str(ICON),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="GoldScalperAI_Connector",
 )
