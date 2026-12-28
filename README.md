@@ -1,115 +1,134 @@
 # Gold Scalper AI Windows Connector
 
-Windows connector for Gold Scalper AI.
+The Windows Connector links a Windows computer running MetaTrader 5 to the
+active Gold Scalper AI BOT service. It provides worker registration,
+account isolation, broker connectivity, heartbeats, telemetry, command
+handling, persistent local state and recovery.
 
-The connector connects MetaTrader 5 to the central Gold Scalper AI
-BOT over HTTPS. It handles worker registration, account isolation,
-MT5 connectivity, broker execution, command delivery, heartbeats,
-telemetry, persistent state and recovery.
+## Release identity
 
-## Main application
+- Connector source: `connector.py`
+- Connector version: `5.40.59`
+- BOT engine module: `GoldScalperAI_BOT.py`
+- Required connector/BOT engine protocol: `1`
+- Windows application: `GoldScalperAI_Connector.exe`
 
-- GoldScalperAI_CONNECTOR.py
+The BOT engine is maintained in the separate BOT repository. The Windows
+build workflow downloads the BOT engine from the repository's `main` branch,
+records the exact commit and SHA-256 in the build log, and checks the required
+engine API and protocol before packaging. Do not substitute an unrelated or
+older BOT file.
 
-## Trading engine dependency
-
-The connector loads GoldScalperAI_BOT.py at runtime.
-
-The BOT remains maintained in its own repository. The Windows
-GitHub Actions build downloads the matching engine source before
-packaging the application.
-
-Do not substitute an unrelated or older BOT file.
-
-## Requirements
+## Supported environment
 
 - Windows 10 or Windows 11, 64-bit
-- MetaTrader 5 desktop terminal
-- Internet connection
-- Valid Gold Scalper AI worker enrollment key
+- MetaTrader 5 desktop terminal installed on the Windows computer
+- Internet access to the Gold Scalper AI WEB and BOT services over HTTPS
+- An owner-provisioned worker enrollment key
 
-Customers do not need to install Python when using the packaged
-Windows installer.
+The packaged installer includes the Python runtime and application
+dependencies; customers do not need to install Python separately.
 
-## Build dependency configuration
+## Automatic service discovery and registration
 
-In this repository, open:
+The connector discovers the active WEB wave from the configured Gold Scalper
+AI WEB authority endpoints. It then verifies that wave's paired BOT service
+and its service identity before sending BOT API requests. It does not accept
+an arbitrary BOT URL or silently fail over to another wave.
 
-Settings -> Secrets and variables -> Actions -> Variables
+For first-time registration, the owner must securely provision the enrollment
+key on the Windows computer before launching the connector. The supported
+environment variable names are:
 
-Create this repository variable:
+- `WORKER_ENROLL_KEY`
+- `GS_WORKER_ENROLL_KEY` (fallback name)
 
-BOT_ENGINE_RAW_URL
+The value must match `WORKER_ENROLL_KEY` configured on the central BOT service
+and must contain at least 32 characters. Do not place the key in source code,
+README files, GitHub repository variables intended for public build inputs,
+or customer-facing screenshots. Set it through an appropriately protected
+Windows environment/configuration process before first launch.
 
-Its value must be the direct raw.githubusercontent.com URL of the
-compatible GoldScalperAI_BOT.py engine source in the BOT repository.
+The connector performs registration automatically and stores its worker token
+and enrollment material using the local protected secret store. Registration
+retries automatically when the service or network is temporarily unavailable.
+There is no customer-facing first-run dialog asking the user to enter a BOT
+URL or enrollment key. If the owner has not provisioned authorization, the
+connector remains waiting for authorization and does not register.
 
-Do not put passwords, customer credentials or enrollment secrets
-in this variable.
+## Windows installation
 
-The build will stop if the engine source is missing or does not
-provide the required engine classes and functions.
+1. Download the versioned `GoldScalperAI_Connector_Setup_5.40.59.exe` (or the
+   matching version produced by the release workflow) from the project's
+   Windows installer release.
+2. Install it for the current Windows user. Administrator elevation is not
+   required by the Inno Setup configuration.
+3. Ensure the owner-provisioned enrollment environment variable is available
+   to the connector process before launching it for first registration.
+4. Launch **Gold Scalper AI Connector** from the Start Menu or desktop shortcut.
+5. Confirm that the connector reports successful registration and that the
+   intended MT5 terminal/account is visible and connected before enabling any
+   trading activity.
 
-## Build locally
+The installer launches the desktop application after installation. The
+application uses the Windows notification area and registers for current-user
+startup after successful registration. The installed program can be launched
+again from its shortcut.
 
-Install Python 3.11 64-bit.
+## Local development and tests
 
-Install dependencies:
+Use 64-bit Python 3.11 on Windows. Place the compatible `GoldScalperAI_BOT.py`
+file beside `connector.py`, then run:
 
-    python -m pip install -r requirements.txt
-    python -m pip install pyinstaller
+```powershell
+python -m pip install -r requirements.txt
+python -m pip install "pyinstaller>=6.10,<7"
+python -m pip check
+python -m py_compile connector.py
+python connector.py selftest
+python connector.py release-check
+```
 
-Place the compatible GoldScalperAI_BOT.py beside the connector.
+Build the standalone application from the repository root with:
 
-Run the connector tests:
+```powershell
+python -m PyInstaller --noconfirm --clean --onedir --windowed `
+  --name GoldScalperAI_Connector `
+  --icon GoldScalperAI.ico `
+  --add-data 'GoldScalperAI_BOT.py;.' `
+  --add-data 'GoldScalperAI.ico;.' `
+  --collect-all MetaTrader5 --collect-all requests --collect-all urllib3 `
+  --collect-all certifi --collect-all charset_normalizer --collect-all idna `
+  --collect-all cryptography --collect-all pystray --collect-all psutil `
+  --collect-all PIL connector.py
+```
 
-    python GoldScalperAI_CONNECTOR.py selftest
+Compile `GoldScalperAI_Installer.iss` with Inno Setup 6. The repository's
+GitHub Actions workflow performs the compatibility checks, connector and BOT
+self-tests, packaging, installer compilation and prerelease publication.
 
-Build:
+## Local data and security
 
-    pyinstaller --clean --noconfirm GoldScalperAI.spec
+The connector keeps protected credentials and durable state on the Windows
+computer. Windows DPAPI is used for protected local secrets. Do not commit or
+share:
 
-Compile installer.iss using Inno Setup 6.
-
-## First run
-
-Start the installed application.
-
-Enter the central BOT HTTPS URL and the worker enrollment key
-when the first-run setup requests them.
-
-The enrollment key must match WORKER_ENROLL_KEY configured on
-the central BOT service.
-
-The connector stores its local protected configuration and
-persistent state on the Windows computer.
-
-## Security
-
-Never commit:
-
-- .env files
-- Worker enrollment keys
-- Customer MT5 passwords
-- Customer account credentials
+- `.env` files or worker enrollment keys
 - Worker authentication tokens
-- Local database files
-- Connector logs
+- Customer MT5 passwords or account credentials
+- Local databases, backups or connector logs
 
-The connector uses Windows DPAPI for protected local secrets.
+The connector uses HTTPS with certificate verification for production
+services and rejects redirects on authenticated API operations. Do not disable
+TLS verification or bypass the paired WEB/BOT wave identity checks.
 
-## Build output
+## Acceptance and trading safety
 
-The Windows build produces:
+A passing source self-test or release check verifies software contracts; it does
+not prove that a particular Windows computer, MT5 terminal, broker account,
+network path or live Render deployment is operational. Verify installation,
+worker registration, MT5 account identity, broker connectivity and account
+assignment on a demo account before authorizing live trading.
 
-GoldScalperAI-Worker-Setup.exe
-
-The installer is intended for Windows 10/11 64-bit.
-
-## Trading safety
-
-Always verify the installation and account assignment on a
-demo account before authorizing live trading.
-
-A successful software build does not prove broker execution,
-network availability or trading profitability.
+A software build does not establish trading profitability or remove market and
+execution risk.
