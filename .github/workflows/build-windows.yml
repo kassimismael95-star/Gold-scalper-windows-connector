@@ -79,30 +79,66 @@ jobs:
 
       - name: Download current compatible BOT engine and pin this build to its exact commit
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
 
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+            throw 'GitHub Actions token is unavailable. Check workflow token permissions.'
+          }
+
           $headers = @{
+            Authorization = "Bearer $env:GITHUB_TOKEN"
             Accept = 'application/vnd.github+json'
             'X-GitHub-Api-Version' = '2022-11-28'
             'User-Agent' = 'GoldScalperAI-Windows-Installer'
           }
 
-          $commitInfo = Invoke-RestMethod `
-            -Uri 'https://api.github.com/repos/kassimismael95-star/Gold-trading-bot/commits/main' `
-            -Headers $headers `
-            -Method Get
+          $commitInfo = $null
+          $lastError = $null
+
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Write-Host "Retrieving BOT main commit (attempt $attempt of 3)..."
+
+              $commitInfo = Invoke-RestMethod `
+                -Uri 'https://api.github.com/repos/kassimismael95-star/Gold-trading-bot/commits/main' `
+                -Headers $headers `
+                -Method Get `
+                -TimeoutSec 30
+
+              break
+            }
+            catch {
+              $lastError = $_
+              Write-Warning "BOT commit lookup attempt $attempt failed: $($_.Exception.Message)"
+
+              if ($attempt -lt 3) {
+                Start-Sleep -Seconds (5 * $attempt)
+              }
+            }
+          }
+
+          if ($null -eq $commitInfo) {
+            throw "Could not retrieve the BOT commit after three attempts. $lastError"
+          }
 
           $botCommit = [string]$commitInfo.sha
+
           if ($botCommit -notmatch '^[0-9a-fA-F]{40}$') {
             throw "GitHub returned an invalid BOT commit SHA: '$botCommit'"
           }
 
           $engineUrl = "https://raw.githubusercontent.com/kassimismael95-star/Gold-trading-bot/$botCommit/GoldScalperAI_BOT.py"
 
-          Invoke-WebRequest -Uri $engineUrl -OutFile 'GoldScalperAI_BOT.py' -Headers @{
-            'User-Agent' = 'GoldScalperAI-Windows-Installer'
-          }
+          Invoke-WebRequest `
+            -Uri $engineUrl `
+            -OutFile 'GoldScalperAI_BOT.py' `
+            -Headers @{
+              'User-Agent' = 'GoldScalperAI-Windows-Installer'
+            } `
+            -TimeoutSec 60
 
           if (!(Test-Path 'GoldScalperAI_BOT.py' -PathType Leaf)) {
             throw 'BOT engine download failed.'
