@@ -1,6 +1,5 @@
-
 #define AppName "Gold Scalper AI Connector"
-#define AppVersion "5.40.62"
+#define AppVersion "5.40.63"
 #define AppPublisher "Gold Scalper AI"
 #define AppExe "GoldScalperAI_Connector.exe"
 
@@ -37,6 +36,10 @@ Name: "{autodesktop}\Gold Scalper AI Connector"; Filename: "{app}\{#AppExe}"; Pa
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Run]
+; Register automatic logon startup even for silent installs. The connector uses
+; Task Scheduler with an interactive, least-privilege token for MT5 compatibility.
+Filename: "{app}\{#AppExe}"; Parameters: "install-startup"; Flags: runhidden nowait
+; Launch the tray application only for interactive installs.
 Filename: "{app}\{#AppExe}"; Parameters: "desktop"; Description: "Launch Gold Scalper AI Connector"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
