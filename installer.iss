@@ -1,58 +1,43 @@
-#define MyAppName "Gold Scalper AI Connector"
-#define AppVersion "5.40.58"
-#define MyAppPublisher "Gold Scalper AI"
-#define MyAppExeName "GoldScalperAI_CONNECTOR.exe"
+
+#define AppName "Gold Scalper AI Connector"
+#define AppVersion "5.40.59"
+#define AppPublisher "Gold Scalper AI"
+#define AppExe "GoldScalperAI_Connector.exe"
 
 [Setup]
-AppId={{9D1E8F52-1A9C-4C51-9E74-0A8D7E2C5731}
-AppName={#MyAppName}
-AppVersion={#MyAppVersion}
-AppPublisher={#MyAppPublisher}
-
-DefaultDirName={autopf}\Gold Scalper AI Connector
-DefaultGroupName=Gold Scalper AI
-
-OutputDir=dist\installer
-OutputBaseFilename=GoldScalperAI-Worker-Setup
-
+AppId={{9C02A7D1-7D4C-4D7A-9A8B-5B37E9C1A510}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher={#AppPublisher}
+DefaultDirName={localappdata}\Programs\Gold Scalper AI Connector
+DefaultGroupName=Gold Scalper AI Connector
+OutputDir=installer-output
+OutputBaseFilename=GoldScalperAI_Connector_Setup_{#AppVersion}
+SetupIconFile=GoldScalperAI.ico
+UninstallDisplayIcon={app}\{#AppExe}
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
-
-PrivilegesRequired=admin
-
-UninstallDisplayName={#MyAppName}
-UninstallDisplayIcon={app}\{#MyAppExeName}
-
+PrivilegesRequired=lowest
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-
+DisableProgramGroupPage=no
 CloseApplications=yes
 RestartApplications=no
 
-[Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
-
-[Tasks]
-Name: "desktopicon"; \
-    Description: "Create a desktop shortcut"; \
-    GroupDescription: "Additional shortcuts:"; \
-    Flags: unchecked
-
 [Files]
-Source: "dist\GoldScalperAI_CONNECTOR.exe"; \
-    DestDir: "{app}"; \
-    Flags: ignoreversion
+Source: "dist\GoldScalperAI_Connector\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "GoldScalperAI.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Gold Scalper AI Connector"; \
-    Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\Gold Scalper AI Connector"; Filename: "{app}\{#AppExe}"; Parameters: "desktop"; WorkingDir: "{app}"; IconFilename: "{app}\GoldScalperAI.ico"
+Name: "{autodesktop}\Gold Scalper AI Connector"; Filename: "{app}\{#AppExe}"; Parameters: "desktop"; WorkingDir: "{app}"; IconFilename: "{app}\GoldScalperAI.ico"; Tasks: desktopicon
 
-Name: "{autodesktop}\Gold Scalper AI Connector"; \
-    Filename: "{app}\{#MyAppExeName}"; \
-    Tasks: desktopicon
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; \
-    Description: "Start Gold Scalper AI Connector"; \
-    Flags: postinstall nowait skipifsilent
+Filename: "{app}\{#AppExe}"; Parameters: "desktop"; Description: "Launch Gold Scalper AI Connector"; Flags: postinstall nowait skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#AppExe}"; Parameters: "uninstall-startup"; Flags: runhidden; RunOnceId: "RemoveGoldScalperAIStartup"
