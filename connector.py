@@ -19199,11 +19199,25 @@ def selftest():
     class _FakeTerminalProcess:
         pid = 12345
         def poll(self): return 0
-    subprocess.Popen = lambda *args, **kwargs: (_popen_calls.append((args, kwargs)) or _FakeTerminalProcess())
+    def _record_mt5_popen(*args, **kwargs):
+        # Observe only attempts to launch the isolated MT5 executable. Windows
+        # runtime/platform helpers may legitimately create unrelated subprocesses;
+        # those must not be mistaken for a duplicate terminal launch.
+        command = args[0] if args else kwargs.get("args")
+        if isinstance(command, (list, tuple)):
+            command_text = " ".join(str(part) for part in command)
+        else:
+            command_text = str(command or "")
+        normalized_command = os.path.normcase(command_text.replace("/", "\\"))
+        normalized_terminal = os.path.normcase(os.path.abspath(_fake_init_path))
+        if normalized_terminal in normalized_command:
+            _popen_calls.append((args, kwargs))
+            return _FakeTerminalProcess()
+        return _original_popen(*args, **kwargs)
+    subprocess.Popen = _record_mt5_popen
     # This test checks the MT5 initialize arguments, not Windows platform
-    # discovery.  platform.system() may itself spawn a subprocess on Windows;
-    # doing that while Popen is deliberately replaced by our fake process
-    # makes the test fail before the connector reaches initialize().
+    # discovery. Keep the platform branch deterministic while allowing unrelated
+    # Windows runtime subprocesses to behave normally.
     platform.system = lambda: "Linux"
     os.environ["GS_MT5_PORTABLE"] = "1"
     os.environ["GS_MT5_START_DELAY"] = "0"
