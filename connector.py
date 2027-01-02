@@ -19206,7 +19206,14 @@ def selftest():
         _manual_launch_absent = not re.search(
             r"\b(?:subprocess\.)?Popen\s*\(", _mt5_connect_source)
         _mt5_init_probe.connect("123456", "test-password", "Broker-Demo", "demo")
-        _path_positional = (_fake_init.args == (_fake_init_path,) and
+        # Windows realpath/abspath may canonicalize the temporary path (for
+        # example, drive-letter casing or 8.3 path aliases). Compare canonical
+        # filesystem identities rather than raw spelling; initialize() must
+        # still receive exactly one positional executable path.
+        _expected_init_path = os.path.normcase(os.path.realpath(os.path.abspath(_fake_init_path)))
+        _actual_init_path = (os.path.normcase(os.path.realpath(os.path.abspath(_fake_init.args[0])))
+                             if len(_fake_init.args) == 1 else None)
+        _path_positional = (_actual_init_path == _expected_init_path and
                             _fake_init.kwargs.get("login") == 123456 and
                             _fake_init.kwargs.get("portable") is True and
                             _mt5_init_probe.account()["connected"] is True and
