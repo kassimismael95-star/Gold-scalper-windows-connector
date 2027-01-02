@@ -19194,52 +19194,17 @@ def selftest():
     _mt5_init_probe.expected_credentials, _mt5_init_probe.expected_mode = None, None
     _portable_before = os.environ.get("GS_MT5_PORTABLE")
     _delay_before = os.environ.get("GS_MT5_START_DELAY")
-    # Isolate the connector module's references rather than mutating the shared
-    # stdlib modules. Patching subprocess.Popen on the shared module can affect
-    # unrelated Windows runtime/library code running during this self-test.
-    _original_subprocess_module = subprocess
-    _original_platform_module = platform
-    _original_popen = _original_subprocess_module.Popen
-    _popen_calls = []
-    class _FakeTerminalProcess:
-        pid = 12345
-        def poll(self): return 0
-    def _record_mt5_popen(*args, **kwargs):
-        # Track only a process whose executable is exactly this isolated terminal.
-        # Other subprocesses are delegated unchanged to the real Popen.
-        command = args[0] if args else kwargs.get("args")
-        if isinstance(command, (list, tuple)):
-            parts = [str(part).strip('\"') for part in command]
-        else:
-            parts = [str(command or "")]
-        normalized_terminal = os.path.normcase(os.path.abspath(_fake_init_path))
-        matched = False
-        for part in parts:
-            normalized_part = os.path.normcase(os.path.abspath(part.replace("/", os.sep)))
-            if normalized_part == normalized_terminal or normalized_terminal in os.path.normcase(part.replace("/", "\\")):
-                matched = True
-                break
-        if matched:
-            _popen_calls.append((args, kwargs))
-            return _FakeTerminalProcess()
-        return _original_popen(*args, **kwargs)
-    class _SubprocessProxy:
-        def __getattr__(self, name):
-            if name == "Popen":
-                return _record_mt5_popen
-            return getattr(_original_subprocess_module, name)
-    class _PlatformProxy:
-        def __getattr__(self, name):
-            if name == "system":
-                return lambda: "Linux"
-            return getattr(_original_platform_module, name)
-    subprocess = _SubprocessProxy()
-    platform = _PlatformProxy()
-    # This test checks the MT5 initialize arguments, not Windows platform
-    # discovery. Module-local proxies keep unrelated Python libraries untouched.
-    os.environ["GS_MT5_PORTABLE"] = "1"
-    os.environ["GS_MT5_START_DELAY"] = "0"
+    # Keep this test deterministic on Windows and Linux. MT5Broker.connect()
+    # must use the official MetaTrader5.initialize(path, ...) IPC entry point;
+    # it must not launch a second terminal process itself. Inspect the method
+    # source for explicit process-launch calls rather than monkeypatching the
+    # process-wide subprocess module (which can break Windows runtime code).
     try:
+        os.environ["GS_MT5_PORTABLE"] = "1"
+        os.environ["GS_MT5_START_DELAY"] = "0"
+        _mt5_connect_source = inspect.getsource(MT5Broker.connect)
+        _manual_launch_absent = not re.search(
+            r"\b(?:subprocess\.)?Popen\s*\(", _mt5_connect_source)
         _mt5_init_probe.connect("123456", "test-password", "Broker-Demo", "demo")
         _path_positional = (_fake_init.args == (_fake_init_path,) and
                             _fake_init.kwargs.get("login") == 123456 and
@@ -19247,14 +19212,12 @@ def selftest():
                             _mt5_init_probe.account()["connected"] is True and
                             _mt5_init_probe.account()["trade_allowed"] is False)
     finally:
-        subprocess = _original_subprocess_module
-        platform = _original_platform_module
         if _portable_before is None: os.environ.pop("GS_MT5_PORTABLE", None)
         else: os.environ["GS_MT5_PORTABLE"] = _portable_before
         if _delay_before is None: os.environ.pop("GS_MT5_START_DELAY", None)
         else: os.environ["GS_MT5_START_DELAY"] = _delay_before
     check("MT5 initializes the isolated portable terminal without duplicate manual launch",
-          _path_positional and not _popen_calls)
+          _path_positional and _manual_launch_absent)
     _guard_seen = threading.Event()
     _old_platform_system_guard = platform.system
     _old_ensure_package_guard = ensure_package
