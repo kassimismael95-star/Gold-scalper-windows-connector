@@ -16798,6 +16798,7 @@ def _selftest_mt5_adapter(check):
 
 def selftest():
     global _system_resource_metrics, find_terminals, ensure_package, _hide_terminal_windows_for_path, data_dir
+    global subprocess, platform
     # Deterministic test mode: production uses the asynchronous manager by default.
     _bot_engine.SUP_DEFAULTS["async_management"] = False
     global original_raw_score, original_confidence, original_dynamic_sl_tp, original_lot_for_entry, original_add_position_ok, _TIERS
@@ -19193,32 +19194,49 @@ def selftest():
     _mt5_init_probe.expected_credentials, _mt5_init_probe.expected_mode = None, None
     _portable_before = os.environ.get("GS_MT5_PORTABLE")
     _delay_before = os.environ.get("GS_MT5_START_DELAY")
-    _original_popen = subprocess.Popen
-    _original_platform_system_init = platform.system
+    # Isolate the connector module's references rather than mutating the shared
+    # stdlib modules. Patching subprocess.Popen on the shared module can affect
+    # unrelated Windows runtime/library code running during this self-test.
+    _original_subprocess_module = subprocess
+    _original_platform_module = platform
+    _original_popen = _original_subprocess_module.Popen
     _popen_calls = []
     class _FakeTerminalProcess:
         pid = 12345
         def poll(self): return 0
     def _record_mt5_popen(*args, **kwargs):
-        # Observe only attempts to launch the isolated MT5 executable. Windows
-        # runtime/platform helpers may legitimately create unrelated subprocesses;
-        # those must not be mistaken for a duplicate terminal launch.
+        # Track only a process whose executable is exactly this isolated terminal.
+        # Other subprocesses are delegated unchanged to the real Popen.
         command = args[0] if args else kwargs.get("args")
         if isinstance(command, (list, tuple)):
-            command_text = " ".join(str(part) for part in command)
+            parts = [str(part).strip('\"') for part in command]
         else:
-            command_text = str(command or "")
-        normalized_command = os.path.normcase(command_text.replace("/", "\\"))
+            parts = [str(command or "")]
         normalized_terminal = os.path.normcase(os.path.abspath(_fake_init_path))
-        if normalized_terminal in normalized_command:
+        matched = False
+        for part in parts:
+            normalized_part = os.path.normcase(os.path.abspath(part.replace("/", os.sep)))
+            if normalized_part == normalized_terminal or normalized_terminal in os.path.normcase(part.replace("/", "\\")):
+                matched = True
+                break
+        if matched:
             _popen_calls.append((args, kwargs))
             return _FakeTerminalProcess()
         return _original_popen(*args, **kwargs)
-    subprocess.Popen = _record_mt5_popen
+    class _SubprocessProxy:
+        def __getattr__(self, name):
+            if name == "Popen":
+                return _record_mt5_popen
+            return getattr(_original_subprocess_module, name)
+    class _PlatformProxy:
+        def __getattr__(self, name):
+            if name == "system":
+                return lambda: "Linux"
+            return getattr(_original_platform_module, name)
+    subprocess = _SubprocessProxy()
+    platform = _PlatformProxy()
     # This test checks the MT5 initialize arguments, not Windows platform
-    # discovery. Keep the platform branch deterministic while allowing unrelated
-    # Windows runtime subprocesses to behave normally.
-    platform.system = lambda: "Linux"
+    # discovery. Module-local proxies keep unrelated Python libraries untouched.
     os.environ["GS_MT5_PORTABLE"] = "1"
     os.environ["GS_MT5_START_DELAY"] = "0"
     try:
@@ -19229,8 +19247,8 @@ def selftest():
                             _mt5_init_probe.account()["connected"] is True and
                             _mt5_init_probe.account()["trade_allowed"] is False)
     finally:
-        subprocess.Popen = _original_popen
-        platform.system = _original_platform_system_init
+        subprocess = _original_subprocess_module
+        platform = _original_platform_module
         if _portable_before is None: os.environ.pop("GS_MT5_PORTABLE", None)
         else: os.environ["GS_MT5_PORTABLE"] = _portable_before
         if _delay_before is None: os.environ.pop("GS_MT5_START_DELAY", None)
